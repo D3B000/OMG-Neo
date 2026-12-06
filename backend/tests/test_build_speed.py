@@ -2,9 +2,10 @@
 from pathlib import Path
 import json
 import subprocess
+import sys
 import tempfile
 import threading
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -43,6 +44,49 @@ class BuildSpeedTests(unittest.TestCase):
                     resource_service.safe_tree(root, root)
             finally:
                 link.rmdir()
+
+    def test_macro_lib_false_positive_does_not_block_140(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "XXMI-Libs-Package-1.4.0"
+            lib = root / "ThirdPartyLibs" / "x64-windows-static" / "lib" / "minhook.x64.lib"
+            lib.parent.mkdir(parents=True)
+            lib.touch()
+            service = BuildService.__new__(BuildService)
+            service.a = SimpleNamespace(project_dir_for=lambda v: str(root))
+            blocker = SimpleNamespace(
+                key="project.libs",
+                detail=r"缺 DirectX11\$(SolutionDir)ThirdPartyLibs\x64-windows-static\lib\minhook.x64.lib")
+            report = SimpleNamespace(ready=False, blockers=[blocker],
+                                     to_tip_text=lambda limit: "not ready")
+            ready, text = service._build_readiness("1.4.0", report)
+            self.assertTrue(ready)
+            self.assertIn("宏路径误报", text)
+            lib.unlink()
+            self.assertFalse(service._build_readiness("1.4.0", report)[0])
+
+    def test_injection_retargets_140_and_restores(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "XXMI-Libs-Package-1.4.0"
+            (root / "DirectX11").mkdir(parents=True)
+            (root / "DirectX11" / "DllMain.cpp").touch()
+            original = [r"DirectX11\DLLMainHook.cpp", r"DirectX11\lock.cpp"]
+            bundle = SimpleNamespace(ALL_SAFE_FILES=original)
+            loader = ModuleType("omg.core.ritual_loader")
+            loader.load_ritual_bundle = Mock(return_value=bundle)
+            omg = ModuleType("omg")
+            core = ModuleType("omg.core")
+            omg.core, core.ritual_loader = core, loader
+            service = BuildService.__new__(BuildService)
+            service.a = SimpleNamespace(project_dir_for=lambda v: str(root))
+            with patch.dict(sys.modules, {"omg": omg, "omg.core": core,
+                                          "omg.core.ritual_loader": loader}):
+                patched = service._prepare_injection("1.4.0", True)
+                self.assertIsNotNone(patched)
+                self.assertEqual(bundle.ALL_SAFE_FILES[0], r"DirectX11\DllMain.cpp")
+                self.assertEqual(original[0], r"DirectX11\DLLMainHook.cpp")
+                _, saved = patched
+                bundle.ALL_SAFE_FILES = saved
+                self.assertEqual(bundle.ALL_SAFE_FILES[0], r"DirectX11\DLLMainHook.cpp")
 
     def test_only_successful_compile_persists_artifact_as_ritual_target(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -66,6 +66,16 @@ DEFAULT_PLATFORM = "x64"
 DEFAULT_TOOLSET = "v143"
 DEFAULT_SDK = "10.0"
 
+#: 工具集 → MSVC 版本区间。v145（VS2026 C++23）从 14.52 起；本机 14.44
+#: 属于 v143，不能因为「VC\\Tools\\MSVC 下有任意版本」就被判为已装 v145。
+_TOOLSET_MSVC_RANGE = {
+    "v140": ((14, 0), (14, 1)),
+    "v141": ((14, 1), (14, 2)),
+    "v142": ((14, 2), (14, 3)),
+    "v143": ((14, 3), (14, 50)),
+    "v145": ((14, 52), None),
+}
+
 #: 仓库内入口工程（相对源码根）。它自带 ProjectReference，编它就带齐依赖。
 ENTRY_PROJECT = os.path.join("DirectX11", "DirectX11.vcxproj")
 SOLUTION_NAME = "StereovisionHacks.sln"
@@ -338,9 +348,13 @@ def probe_toolsets(install_root: str,
                 os.path.dirname(hit)))))
             if ver:
                 versions.append(ver)
-        if versions:
-            versions.sort(key=_ver_key, reverse=True)
-            found.append(f"{toolset} ({versions[0]})")
+        versions.sort(key=_ver_key, reverse=True)
+        floor, ceiling = _TOOLSET_MSVC_RANGE.get(low, ((14, 0), None))
+        usable = [ver for ver in versions
+                  if _ver_key(ver) >= floor
+                  and (ceiling is None or _ver_key(ver) < ceiling)]
+        if usable:
+            found.append(f"{toolset} ({usable[0]})")
         else:
             missing.append(toolset)
 
@@ -409,7 +423,10 @@ def check_toolchain(toolsets: Sequence[str],
         items.append(CheckItem(
             "toolchain.toolset", "生成工具集", STATUS_MISS,
             f"缺 {'、'.join(missing)}",
-            "VS 安装里补装对应 MSVC 工具集（工程要求 v143）",
+            "VS 安装里补装对应 MSVC 工具集（"
+            + "；".join(f"{t} 需 MSVC ≥14.52" if t.lower() == "v145"
+                      else f"{t} 需对应版本 MSVC" for t in missing)
+            + "）；源码包由 OMGLite 自动降级时会改用 v143",
             FixAction(FIX_URL, "安装生成工具", URL_BUILD_TOOLS)))
 
     ok, ver = probe_sdk(sdk_required)
@@ -459,6 +476,26 @@ def _is_repo_path(token: str) -> bool:
         return False
     return (token.startswith("..") or token.startswith("." + os.sep)
             or token.startswith("./") or os.sep in token or "/" in token)
+
+
+#: MSBuild 内建宏：$(SolutionDir) 指向 .sln 所在目录（这里即源码根），带尾部反斜杠
+_SOLUTION_DIR_MACRO = re.compile(r"\$\(SolutionDir\)", re.IGNORECASE)
+
+
+def _expand_msbuild_macros(token: str, root: str) -> str:
+    """展开仓库内路径里的 MSBuild 宏，当前只处理 ``$(SolutionDir)``。
+
+    vcxproj 的 ``AdditionalDependencies`` 常写成 ``$(SolutionDir)ThirdPartyLibs\\...``。
+    MSBuild 会把它展开成 sln 所在目录，但本模块是纯静态解析，若把宏当普通字符
+    拼到 vcxproj 所在目录（如 ``DirectX11\\``）后面，就会得到不存在的路径并误报
+    「静态库缺失」。原始 token 仍保留在 ``libs[].raw`` 供展示，这里只改用于
+    存在性判断的绝对路径。宏名大小写不敏感，符合 MSBuild 语义。
+    """
+    if "$(" not in token or not root:
+        return token
+    # MSBuild 的 $(SolutionDir) 展开后带尾部反斜杠（sln 目录路径本身含分隔符），
+    # 少了它就会把 root 和紧跟的路径拼成一个目录名。
+    return _SOLUTION_DIR_MACRO.sub(lambda _m: root + os.sep, token)
 
 
 def _parse_vcxproj(path: str, config: str, platform: str) -> dict:
@@ -560,7 +597,8 @@ def inspect_project(root: str, config: str = DEFAULT_CONFIG,
         for raw in info["libs"]:
             if not _is_repo_path(raw):
                 continue
-            abs_path = os.path.normpath(os.path.join(os.path.dirname(path), raw))
+            expanded = _expand_msbuild_macros(raw, root)
+            abs_path = os.path.normpath(os.path.join(os.path.dirname(path), expanded))
             if abs_path.lower() in libs_seen:
                 continue
             libs_seen.add(abs_path.lower())
@@ -822,6 +860,9 @@ def run_report(root: str = "", config: str = DEFAULT_CONFIG,
 # ===========================================================================
 #: (正则, 标题, 建议, fix.kind, fix.payload)
 _ERROR_RULES = (
+    (r"C\+\+23 builds require Visual Studio 2026|Cxx23\.props", "工具集不满足 C++23 要求",
+     "源码要求 VS2026 / MSVC 14.52+；请更新 OMG 让构建前兼容补丁生效，或安装 VS2026",
+     FIX_NONE, ""),
     (r"MSB8020", "缺少生成工具",
      "工程要求的 MSVC 工具集没装（通常是 v143），补装后重试",
      FIX_URL, URL_BUILD_TOOLS),

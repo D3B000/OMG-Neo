@@ -43,10 +43,21 @@ MSBuild 记``error MSB3073``，入口工程整个失败 —— d3d11.dll 编不�
 （如本次失败的 1.2.0）也能被就地修好，不必让用户重新下载一遍源码。
 
 只依赖标准库，headless 可直接导入与自测。
+
+工具集兼容（Forked-1.3.4-nhd.44）
+--------------------------------
+上游 fork 把全部 ``.vcxproj`` 的 ``PlatformToolset`` 从 v143 升到 v145，并在
+``tools/msbuild/Cxx23.props`` 里加了硬门槛：v145 要求 VS2026 18.12 + MSVC
+14.52。源码实际只用到 ``std::expected``，本机 MSVC 14.44 在
+``/std:c++23preview``（v170 目标里 ``stdcpp23`` 映射到此开关）下已经能编过。
+因此本机没装 14.52+ 时，把 v145 就地降级为 v143；``Cxx23.props`` 的守卫因为
+``PlatformToolset != v145`` 而自动失效，无需改动 props。装了 VS2026 的机器
+跳过该补丁，继续走上游原生的 v145 流程。
 """
 
 from __future__ import annotations
 
+import glob
 import logging
 import os
 import re
@@ -82,6 +93,26 @@ _VERSION_SUFFIX_RE = re.compile(r"(\d+(?:\.\d+)*)\s*$")
 #: 官方仓库地址（写进 VER_COMMENTS_STR，语义上等价于脚本里的 remote.origin.url）
 UPSTREAM_URL = "https://github.com/SpectrumQT/XXMI-Libs-Package"
 
+#: fork 上游把工具集升到 v145，要求 MSVC 14.52+；本机没有时降级到 v143。
+_TOOLSET_RE = re.compile(
+    r"(<PlatformToolset\b[^>]*>)\s*v145\s*(</PlatformToolset\s*>)",
+    re.IGNORECASE,
+)
+_TOOLSET_COMPAT = "v143"
+#: v145 的 Cxx23.props 明确要求 MSVC 14.52（VS2026 18.12）
+_CPP23_MSVC_MIN = (14, 52)
+
+#: 仪式包对 DLLMainHook.cpp 做定点死代码注入时依赖的锚点。2.0.0 fork 改写了
+#: hook 实现，只保留 ``case DLL_PROCESS_ATTACH:``，导致只插调用不插定义，
+#: MSBuild 报 C3861。这里补一个无副作用的兼容壳，让注入器补齐定义。
+DLLMAIN_HOOK = os.path.join("DirectX11", "DLLMainHook.cpp")
+RITUAL_ANCHOR_MARKER = "// XXMI ritual injector anchors"
+_RITUAL_ANCHORS = (
+    "CNktHookLib cHookMgr;",
+    "static void RemoveHooks()",
+    "cHookMgr.UnhookAll()",
+)
+
 
 # ===========================================================================
 # 结果类型
@@ -94,14 +125,21 @@ class PrepResult(NamedTuple):
     exec_patched: bool             # 是否给 Exec 加了 ContinueOnError
     skipped: str                   # 跳过原因（中文，仅供日志/UI 展示）
     detail: str                    # 一行摘要
+    toolset_patched: bool = False  # 是否把 v145 降级成 v143
+    ready: bool = True             # prepare_source 明确给出的「可以继续构建」结论
+    anchors_patched: bool = False  # 是否补了 DLLMainHook 仪式注入锚点
 
     @property
     def ok(self) -> bool:
         """预处理是否处于「构建可以继续」的状态。
 
-        未改动（不需要改/ 是真仓库/ 版本号解析不出）也算 OK —— 只有
-        「该改却没改成」才是不 OK。
+        兼容旧调用：只传 5 个字段时维持原有判定；:func:`prepare_source`
+        会用 ``ready`` 明确覆盖（工具集补丁单独生效时也应放行）。
         """
+        if not self.ready:
+            return False
+        if self.toolset_patched or self.anchors_patched:
+            return True
         return not self.changed or (self.header_written and self.exec_patched)
 
 
@@ -151,13 +189,13 @@ def render_generated_header(root: str) -> Optional[str]:
     )
 
 
-def _atomic_write_text(path: str, text: str) -> None:
-    """原子落盘（.tmp + os.replace），编码 utf-8 无 BOM、行尾 \\n。
+def _atomic_write_text(path: str, text: str, bom: bool = False) -> None:
+    """原子落盘（.tmp + os.replace），bom=True 时保留 UTF-8 BOM（vcxproj 需要） \\n。
 
     与 d3dx.ini 那套写入纪律一致：中断时不留半截文件，原文件完好。
     """
     tmp = path + ".omgtmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+    with open(tmp, "w", encoding="utf-8-sig" if bom else "utf-8", newline="\n") as f:
         f.write(text)
     os.replace(tmp, path)
 
@@ -227,6 +265,151 @@ def patch_version_exec(root: str) -> bool:
     return True
 
 
+# ===========================================================================
+# 工具集兼容（v145 → v143）
+# ===========================================================================
+def _vcxproj_files(root: str) -> List[str]:
+    """列出源码树里的 vcxproj（跳过构建产物目录，避免改到中间文件）。"""
+    out: List[str] = []
+    skip = {"x64", "debug", "release", ".git", "ipch"}
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d.lower() not in skip]
+        for name in files:
+            if name.lower().endswith(".vcxproj"):
+                out.append(os.path.join(base, name))
+    return sorted(out)
+
+
+def needs_toolset_patch(root: str) -> bool:
+    """源码是否仍要求本机装不了的 v145 工具集（只读判断）。"""
+    if not root or not os.path.isdir(root):
+        return False
+    for path in _vcxproj_files(root):
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                if _TOOLSET_RE.search(f.read()):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def has_cpp23_toolset() -> bool:
+    """本机是否装了上游要求的 MSVC 14.52+（VS2026 18.12 工具集）。
+
+    复用 :mod:`omg.core.build_env` 的探测口径（vswhere → 安装根 → MSVC 版本），
+    但在函数内部导入，避免与 build_env 形成模块级循环依赖。
+    探测失败一律按「没装」处理 —— 大不了做一次无害的降级补丁。
+    """
+    try:
+        from omg.core import build_env
+        msbuild, _ = build_env.locate_msbuild()
+        if not msbuild:
+            return False
+        install = build_env._install_root(msbuild)
+        versions = []
+        for path in glob.glob(os.path.join(install, "VC", "Tools", "MSVC", "14.*")):
+            if os.path.isdir(path):
+                versions.append(build_env._ver_key(os.path.basename(path)))
+        return any(v >= _CPP23_MSVC_MIN for v in versions)
+    except Exception as e:  # noqa: BLE001 - 探测异常不能拖垮构建
+        logger.debug("C++23 工具集探测失败: %s", e)
+        return False
+
+
+def patch_toolset(root: str) -> bool:
+    """把全部 vcxproj 的 ``v145`` 改成 ``v143``；幂等，返回是否真的改了磁盘。
+
+    ``Cxx23.props`` 的硬门槛只在 ``PlatformToolset == v145`` 时触发，降级后
+    自动失效；v170 目标把 ``stdcpp23`` 映射成 ``/std:c++23preview``，本机
+    MSVC 14.44 已能编译源码实际用到的 ``std::expected``。
+    """
+    changed = False
+    for path in _vcxproj_files(root):
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                text = f.read()
+            patched = _TOOLSET_RE.sub(r"\g<1>" + _TOOLSET_COMPAT + r"\g<2>", text)
+            if patched == text:
+                continue
+            _atomic_write_text(path, patched, bom=True)
+            changed = True
+        except OSError as e:
+            logger.warning("工具集补丁 %s 失败: %s", path, e)
+    if changed:
+        logger.info("已将源码工具集 v145 降级为 v143（本机 MSVC < 14.52）")
+    return changed
+
+
+def _ritual_anchor_targets(root: str) -> List[str]:
+    """仪式注入会读 ``<file>.clean`` 基线，因此当前文件与基线都要补。"""
+    path = os.path.join(root, DLLMAIN_HOOK)
+    targets = [path]
+    baseline = path + ".clean"
+    if os.path.isfile(baseline):
+        targets.append(baseline)
+    return targets
+
+
+def _needs_anchors_in(path: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return False
+    if RITUAL_ANCHOR_MARKER in text:
+        return False
+    return not all(anchor in text for anchor in _RITUAL_ANCHORS)
+
+
+def needs_ritual_anchors(root: str) -> bool:
+    """DLLMainHook.cpp 或其 ``.clean`` 基线是否缺少仪式注入锚点（只读判断）。"""
+    return any(_needs_anchors_in(path) for path in _ritual_anchor_targets(root))
+
+
+def ensure_ritual_anchors(root: str) -> bool:
+    """给 anchor-less 的 DLLMainHook.cpp（含 ``.clean`` 基线）补兼容壳。
+
+    注入器会在 ``static void RemoveHooks()`` 前插入生成的函数定义，在
+    ``cHookMgr.UnhookAll()`` 后插清理调用，并把 ``case DLL_PROCESS_ATTACH:``
+    之后的调用插到定义之后。空壳本身不被调用，只为给注入器提供合法落点。
+    """
+    changed = False
+    for path in _ritual_anchor_targets(root):
+        if not _needs_anchors_in(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+            with open(path, "rb") as raw:
+                bom = raw.read(3) == b"\xef\xbb\xbf"
+            lines = text.splitlines()
+            insert_at = next((i for i, line in enumerate(lines)
+                              if "static void RemoveHooks(" in line), None)
+            if insert_at is None:
+                insert_at = next((i for i, line in enumerate(lines)
+                                  if "BOOL WINAPI DllMain" in line), 0)
+            shim = [
+                RITUAL_ANCHOR_MARKER,
+                "// CNktHookLib cHookMgr;",
+                "static void RemoveHooks()",
+                "{",
+                "\t// cHookMgr.UnhookAll();",
+                "}",
+                "",
+            ]
+            lines[insert_at:insert_at] = shim
+            _atomic_write_text(path, "\n".join(lines) + "\n", bom=bom)
+            changed = True
+        except OSError as e:
+            logger.warning("补丁 %s 的仪式锚点失败: %s", path, e)
+    if changed:
+        logger.info("已为 %s（含 .clean 基线）补仪式注入锚点", DLLMAIN_HOOK)
+    return changed
+
+
 def needs_patch(root: str) -> bool:
     """该目录是否**待**打补丁（只读判断，供环境检测用）。"""
     path = os.path.join(root, ENTRY_VCXPROJ)
@@ -250,34 +433,68 @@ def is_git_repo(root: str) -> bool:
 def prepare_source(root: str) -> PrepResult:
     """对一份解压好的源码工程做构建前预处理，返回 :class:`PrepResult`。
 
-    幂等：已打过补丁 / 头文件已在/ 确实是 Git 仓库时都不再动磁盘。
-    任何 IO 异常都在内部吞掉并降级，绝不让预处理把构建流程本身搞挂。
+    三类预处理互不依赖：
+
+    1. 非 Git 包补 ``version.generated.h`` + 给 ``GenerateVersionHeader`` 放行；
+    2. 本机 MSVC < 14.52 时把 fork 的 v145 工具集降级为 v143；
+    3. 给 2.0.0 fork 的 ``DLLMainHook.cpp`` 补仪式注入锚点，避免 C3861。
+
+    幂等：已打过的补丁不再动磁盘。任何 IO 异常都在内部吞掉并降级，
+    绝不让预处理把构建流程本身搞挂。
     """
     if not root or not os.path.isdir(root):
-        return PrepResult(False, False, False, "源码目录不存在", "源码目录不存在")
+        return PrepResult(False, False, False, "源码目录不存在", "源码目录不存在", ready=False)
 
-    if is_git_repo(root):
-        return PrepResult(False, False, False, "Git 仓库", "源码是 Git 仓库，无需处理")
+    git = is_git_repo(root)
+    ver = version_tuple(root)
+    entry = os.path.isfile(os.path.join(root, ENTRY_VCXPROJ))
+    cpp23 = has_cpp23_toolset()
+    toolset_needed = needs_toolset_patch(root) and not cpp23
+    anchors_needed = needs_ritual_anchors(root)
+    version_needed = (not git and ver is not None and entry
+                      and (needs_patch(root)
+                           or not os.path.isfile(os.path.join(root, GENERATED_HEADER))))
 
-    if version_tuple(root) is None:
-        return PrepResult(False, False, False, "版本号无法识别",
-                          f"目录名不含版本号，跳过预处理：{os.path.basename(root)}")
-
-    if not os.path.isfile(os.path.join(root, ENTRY_VCXPROJ)):
-        return PrepResult(False, False, False, "入口工程缺失",
-                          f"缺少 {ENTRY_VCXPROJ}，跳过预处理")
-
-    if not needs_patch(root) and os.path.isfile(os.path.join(root, GENERATED_HEADER)):
+    if not version_needed and not toolset_needed and not anchors_needed:
+        if git:
+            return PrepResult(False, False, False, "Git 仓库",
+                              "源码是 Git 仓库，工具集满足要求，无需处理")
+        if ver is None:
+            return PrepResult(False, False, False, "版本号无法识别",
+                              f"目录名不含版本号，跳过预处理：{os.path.basename(root)}")
+        if not entry:
+            return PrepResult(False, False, False, "入口工程缺失",
+                              f"缺少 {ENTRY_VCXPROJ}，跳过预处理")
         return PrepResult(False, False, False, "已处理", "预处理已生效，无需重复处理")
 
-    header = ensure_generated_header(root)
-    patched = patch_version_exec(root)
-    if header and patched:
-        return PrepResult(True, True, True, "", "已生成版本头并放行生成步骤")
-    # 单条成功也算部分生效（如未来上游改了 Exec 的写法而头文件已补）
-    done = [n for n, ok in (("版本头", header), ("Exec 容错", patched)) if ok]
-    detail = "、".join(done) if done else "预处理未生效"
-    return PrepResult(bool(done), header, patched, "", detail)
+    header = ensure_generated_header(root) if version_needed else False
+    patched = patch_version_exec(root) if version_needed else False
+    toolset = patch_toolset(root) if toolset_needed else False
+    anchors = ensure_ritual_anchors(root) if anchors_needed else False
+
+    header_path = os.path.join(root, GENERATED_HEADER)
+    version_pending = version_needed and (
+        needs_patch(root) or not os.path.isfile(header_path))
+    toolset_pending = needs_toolset_patch(root) and not cpp23
+    anchors_pending = needs_ritual_anchors(root)
+    ready = not version_pending and not toolset_pending and not anchors_pending
+
+    done = [name for name, ok in (
+        ("版本头", header), ("Exec 容错", patched), ("工具集 v143", toolset),
+        ("仪式锚点", anchors)) if ok]
+    pending = [name for name, ok in (
+        ("版本头", version_pending), ("工具集", toolset_pending),
+        ("仪式锚点", anchors_pending)) if ok]
+    detail = ("已生成版本头并放行生成步骤" if header and patched
+              else "、".join(done) if done else "预处理未生效")
+    if toolset:
+        detail += "；工具集 v145→v143"
+    if anchors:
+        detail += "；已补 DLLMainHook 仪式锚点"
+    if pending:
+        detail += "；仍待处理：" + "、".join(pending)
+    return PrepResult(bool(done), header, patched, "", detail,
+                      toolset_patched=toolset, ready=ready, anchors_patched=anchors)
 
 
 def scan_projects(project_dir: str) -> List[str]:
@@ -293,8 +510,8 @@ def scan_projects(project_dir: str) -> List[str]:
         full = os.path.join(project_dir, name)
         if not name.startswith(PROJECT_PREFIX) or not os.path.isdir(full):
             continue
-        if is_git_repo(full):
+        if is_git_repo(full) and not needs_toolset_patch(full) and not needs_ritual_anchors(full):
             continue
-        if needs_patch(full):
+        if needs_patch(full) or needs_toolset_patch(full) or needs_ritual_anchors(full):
             out.append(full)
     return out

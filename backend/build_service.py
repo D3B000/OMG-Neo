@@ -100,6 +100,97 @@ class BuildService:
         safe_tree(Path(self.a.project_dir_for(version)), self.root)
         return version
 
+    def _prepare_source_for_build(self, version, text=None):
+        """环境检测前先跑构建前预处理，让检测看到补丁后的工具集。
+
+        ``build_project`` 内部仍会再跑一次（幂等），这里提前是为了让
+        ``build.environment`` / ``build.compile`` 的 env gate 不把 fork 的
+        v145 误判为可构建，也不会在补丁生效前就拦下构建。
+        """
+        if not version:
+            return
+        root_for = getattr(self.a, "project_dir_for", None)
+        if root_for is None:
+            return  # 单测里的简化 stub 没有目录解析器
+        prep = getattr(self.a, "source_prep", None)
+        if prep is None:
+            from omg.core import source_prep as prep
+        root = Path(root_for(version))
+        result = prep.prepare_source(str(root))
+        if result.changed and text:
+            text(result.detail)
+        if not result.ok:
+            raise ValueError(f"源码预处理失败：{result.detail}")
+
+    def _build_readiness(self, version, report):
+        """Return ``(ready, text)`` for the build gate.
+
+        XXMI-Libs-Package 1.4.0 references its static libs through
+        ``$(SolutionDir)``.  ``build_env`` does not expand MSBuild macros, so
+        it reports those libs as missing even though they are present.  Only
+        that exact false positive is tolerated; every other blocker still
+        stops the build.
+        """
+        text = report.to_tip_text(180)
+        if report.ready:
+            return True, text
+        blockers = list(getattr(report, "blockers", []))
+        macro = [item for item in blockers
+                 if getattr(item, "key", "") == "project.libs"
+                 and "$(SolutionDir)" in (getattr(item, "detail", "") or "")]
+        if not macro or len(macro) != len(blockers):
+            return False, text
+        root = Path(self.a.project_dir_for(version)) if version else None
+        if root is None or not root.is_dir():
+            return False, text
+        names = set()
+        for item in macro:
+            names.update(name.lower() for name in
+                         re.findall(r"[A-Za-z0-9_.-]+\.lib", getattr(item, "detail", "") or ""))
+        if not names:
+            return False, text
+        present = {path.name.lower() for path in root.rglob("*.lib")}
+        if not names <= present:
+            return False, text
+        return True, text + "；已忽略 $(SolutionDir) 宏路径误报"
+
+    def _prepare_injection(self, version, optimize):
+        """Retarget the compiled injector for 1.4.0's ``DllMain.cpp``.
+
+        The bundle hardcodes ``DirectX11\\DLLMainHook.cpp`` as the mandatory
+        injection target.  1.4.0 renamed that file to ``DllMain.cpp``, so the
+        module-level safe-file list is patched for this build only.  2.0.0's
+        missing anchors are handled by ``source_prep`` instead: the compiled
+        injector ignores safe-file edits for its mandatory target, so the
+        source itself must carry the anchors.  Returns ``(bundle,
+        original_files)`` when patched, else ``None``.
+        """
+        if not optimize or not version:
+            return None
+        try:
+            from omg.core.ritual_loader import load_ritual_bundle
+        except ImportError:
+            return None
+        bundle = load_ritual_bundle()
+        original = getattr(bundle, "ALL_SAFE_FILES", None)
+        if original is None:
+            return None
+        root = Path(self.a.project_dir_for(version))
+        if (root / "DirectX11" / "DLLMainHook.cpp").is_file():
+            return None
+        if not (root / "DirectX11" / "DllMain.cpp").is_file():
+            return None
+
+        def norm(value):
+            return str(value).replace("/", "\\")
+
+        updated = [r"DirectX11\DllMain.cpp" if norm(item) == r"DirectX11\DLLMainHook.cpp" else item
+                   for item in original]
+        if [norm(item) for item in updated] == [norm(item) for item in original]:
+            return None
+        bundle.ALL_SAFE_FILES = updated
+        return bundle, original
+
     def record(self, kind, source):
         path = self.root / kind / "d3d11.dll"
         no_links(path, self.root)
@@ -178,20 +269,30 @@ class BuildService:
             version = options["project"]
             if version:
                 self.project()
+            self._prepare_source_for_build(version, text)
             report = a.run_env_check(version, options["optimize"])
-            self.environment = {"ready": report.ready, "text": report.to_tip_text(180)}
-            message = self.environment["text"]
+            ready, detail = self._build_readiness(version, report)
+            self.environment = {"ready": ready, "text": detail}
+            message = detail
         elif action in ("compile", "ritual"):
             if action == "compile":
                 self.invalidate("artifact")
                 if options["autoRitual"]:
                     self.invalidate("output")
                 version = self.project()
+                self._prepare_source_for_build(version, text)
                 report = a.run_env_check(version, options["optimize"])
-                self.environment = {"ready": report.ready, "text": report.to_tip_text(180)}
-                if not report.ready:
-                    raise ValueError(report.to_tip_text(180))
-                ok, info = a.build_project(version, options["optimize"], callback=text)
+                ready, detail = self._build_readiness(version, report)
+                self.environment = {"ready": ready, "text": detail}
+                if not ready:
+                    raise ValueError(detail)
+                injection = self._prepare_injection(version, options["optimize"])
+                try:
+                    ok, info = a.build_project(version, options["optimize"], callback=text)
+                finally:
+                    if injection:
+                        bundle, original_files = injection
+                        bundle.ALL_SAFE_FILES = original_files
                 checked(ok, info)
                 self.record("artifact", version)
                 self.select({"target": str(Path(a.ARTIFACT_DLL).absolute())})

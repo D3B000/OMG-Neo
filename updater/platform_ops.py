@@ -57,12 +57,16 @@ def running_processes(target: Path) -> list[str]:
                     if kernel.QueryFullProcessImageNameW(process, 0, buffer, ctypes.byref(length)):
                         # PyInstaller's bootloader and child share the same EXE.
                         # Both can remain running in the excluded updater path.
+                        # WorkBuddy's Python can be launched through a junction: compare
+                        # resolved paths too, otherwise a live process is reported as idle.
+                        image = os.path.realpath(buffer.value)
+                        current = os.path.realpath(sys.executable)
                         if (getattr(sys, 'frozen', False)
-                                and os.path.normcase(os.path.abspath(buffer.value)) ==
-                                os.path.normcase(os.path.abspath(sys.executable))):
+                                and os.path.normcase(image) == os.path.normcase(current)):
                             ok = kernel.Process32NextW(snapshot, ctypes.byref(entry))
                             continue
-                        if inside(Path(buffer.value), target):
+                        if (inside(Path(buffer.value), target)
+                                or inside(Path(image), Path(os.path.realpath(target)))):
                             found.append(f'{entry.szExeFile} (PID {entry.th32ProcessID})')
                     elif entry.szExeFile.lower() in {'omg_neo.exe', 'omg_backend.exe', 'omg_injector.exe'}:
                         raise RuntimeError(f'无法核对进程路径：{entry.szExeFile}，请先关闭它。')

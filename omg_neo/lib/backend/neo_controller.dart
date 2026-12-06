@@ -403,8 +403,18 @@ class NeoController extends ChangeNotifier {
       // was rejected while scanning. The backend owns the frozen config.
       if (!(method.startsWith('bisect.') && bisectActive)) await flush();
       final result = await backend.call(method, params);
-      if (!_finished.remove(result['taskId'])) {
-        taskId = result['taskId'] as String;
+      final acceptedId = result['taskId'] as String?;
+      if (acceptedId == null) {
+        // A backend may answer a business method synchronously (no taskId and
+        // no task.finished). Consume the payload here instead of leaving the UI
+        // stuck in busy state or casting null to String.
+        busy = false;
+        taskKind = '';
+        if (result['cleanup'] != null) {
+          cleanup = Map<String, dynamic>.from(result['cleanup'] as Map);
+        }
+      } else if (!_finished.remove(acceptedId)) {
+        taskId = acceptedId;
       }
     } catch (exception) {
       if (method.startsWith('build.')) _buildLog('$exception');
