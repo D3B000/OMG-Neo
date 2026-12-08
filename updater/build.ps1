@@ -1,4 +1,4 @@
-param([string]$Python = 'python')
+﻿param([string]$Python = 'python')
 $ErrorActionPreference = 'Stop'
 $updaterRoot = $PSScriptRoot
 $previousPreference = $ErrorActionPreference
