@@ -1,4 +1,4 @@
-"""构建前预处理：v145→v143 兼容补丁与工具集版本校验。"""
+"""构建前预处理：v143/v145 双向向下兼容配置与工具集版本校验。"""
 from pathlib import Path
 import tempfile
 import unittest
@@ -71,6 +71,31 @@ class SourcePrepCompatTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("v143", detail)
             self.assertEqual(missing, ["v145"])
+
+    def test_vs18_msvc_52_does_not_count_as_v143(self):
+        """VS18 只装 14.52 时，MSBuild 仍找不到 v143，源码必须切到 v145。"""
+        with tempfile.TemporaryDirectory() as temp:
+            cl = Path(temp) / "VC" / "Tools" / "MSVC" / "14.52.37025" / "bin" / "Hostx64" / "x64" / "cl.exe"
+            cl.parent.mkdir(parents=True)
+            cl.touch()
+            ok, detail, missing = build_env.probe_toolsets(temp, ["v143", "v145"])
+            self.assertFalse(ok)
+            self.assertIn("v145 (14.52.37025)", detail)
+            self.assertEqual(missing, ["v143"])
+
+    def test_v143_retargeted_to_v145_on_vs18(self):
+        """官方 1.4.5 的 v143 工程在 VS18 上应被改成 v145（MSB8020 规避）。"""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "XXMI-Libs-Package-1.4.5"
+            entry = self._make_project(root)
+            entry.write_text(VCXPROJ_EXEC.replace("v145", "v143"), encoding="utf-8-sig")
+            with patch.object(source_prep, "has_cpp23_toolset", return_value=True):
+                result = source_prep.prepare_source(str(root))
+                self.assertTrue(result.ok)
+                self.assertTrue(result.toolset_patched)
+                text = entry.read_text(encoding="utf-8-sig")
+                self.assertIn("<PlatformToolset>v145</PlatformToolset>", text)
+                self.assertNotIn("<PlatformToolset>v143</PlatformToolset>", text)
 
 
 if __name__ == "__main__":

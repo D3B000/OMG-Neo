@@ -66,8 +66,9 @@ DEFAULT_PLATFORM = "x64"
 DEFAULT_TOOLSET = "v143"
 DEFAULT_SDK = "10.0"
 
-#: 工具集 → MSVC 版本区间。v145（VS2026 C++23）从 14.52 起；本机 14.44
-#: 属于 v143，不能因为「VC\\Tools\\MSVC 下有任意版本」就被判为已装 v145。
+#: 工具集 → MSVC 版本区间。这里按 MSBuild 能识别的**已安装工具集**判断：
+#: v143 由 VS2022 的 14.3x 提供，VS18 只装 14.52 时不能蹭用（MSB8020）；
+#: v145（VS2026 C++23）从 14.52 起。源码侧由 source_prep 双向切到本机可用工具集。
 _TOOLSET_MSVC_RANGE = {
     "v140": ((14, 0), (14, 1)),
     "v141": ((14, 1), (14, 2)),
@@ -424,9 +425,12 @@ def check_toolchain(toolsets: Sequence[str],
             "toolchain.toolset", "生成工具集", STATUS_MISS,
             f"缺 {'、'.join(missing)}",
             "VS 安装里补装对应 MSVC 工具集（"
-            + "；".join(f"{t} 需 MSVC ≥14.52" if t.lower() == "v145"
-                      else f"{t} 需对应版本 MSVC" for t in missing)
-            + "）；源码包由 OMGLite 自动降级时会改用 v143",
+            + "；".join(
+                f"{t} 需 MSVC ≥14.52" if t.lower() == "v145"
+                else f"{t} 需 VS2022 的 14.3x MSVC" if t.lower() == "v143"
+                else f"{t} 需对应版本 MSVC"
+                for t in missing)
+            + "）；源码包会按本机工具集采用向下兼容配置",
             FixAction(FIX_URL, "安装生成工具", URL_BUILD_TOOLS)))
 
     ok, ver = probe_sdk(sdk_required)

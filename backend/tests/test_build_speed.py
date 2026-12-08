@@ -45,48 +45,49 @@ class BuildSpeedTests(unittest.TestCase):
             finally:
                 link.rmdir()
 
-    def test_macro_lib_false_positive_does_not_block_140(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "XXMI-Libs-Package-1.4.0"
-            lib = root / "ThirdPartyLibs" / "x64-windows-static" / "lib" / "minhook.x64.lib"
-            lib.parent.mkdir(parents=True)
-            lib.touch()
-            service = BuildService.__new__(BuildService)
-            service.a = SimpleNamespace(project_dir_for=lambda v: str(root))
-            blocker = SimpleNamespace(
-                key="project.libs",
-                detail=r"缺 DirectX11\$(SolutionDir)ThirdPartyLibs\x64-windows-static\lib\minhook.x64.lib")
-            report = SimpleNamespace(ready=False, blockers=[blocker],
-                                     to_tip_text=lambda limit: "not ready")
-            ready, text = service._build_readiness("1.4.0", report)
-            self.assertTrue(ready)
-            self.assertIn("宏路径误报", text)
-            lib.unlink()
-            self.assertFalse(service._build_readiness("1.4.0", report)[0])
+    def test_build_gate_follows_environment_report(self):
+        # $(SolutionDir) 由 build_env 展开后做存在性判断，门禁不再为「宏误报」
+        # 开后门：报告说不行就是不行，避免把 LNK1104 推迟到 MSBuild。
+        service = BuildService.__new__(BuildService)
+        report = SimpleNamespace(ready=False, blockers=[object()],
+                                 to_tip_text=lambda limit: "not ready")
+        self.assertEqual(service._build_readiness("1.4.0", report), (False, "not ready"))
+        report.ready = True
+        self.assertEqual(service._build_readiness("1.4.0", report), (True, "not ready"))
 
-    def test_injection_retargets_140_and_restores(self):
+    def test_source_flags_renamed_hook_as_unsupported_injector(self):
+        # 官方 1.4.x 把 hook 文件改名为 DllMain.cpp，而仪式包的注入白名单是
+        # 编译期常量（实测改模块属性无效），因此只能如实标为「深度注入不可用」。
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp) / "XXMI-Libs-Package-1.4.0"
+            root = Path(temp) / "XXMI-Libs-Package-1.4.5"
             (root / "DirectX11").mkdir(parents=True)
             (root / "DirectX11" / "DllMain.cpp").touch()
-            original = [r"DirectX11\DLLMainHook.cpp", r"DirectX11\lock.cpp"]
-            bundle = SimpleNamespace(ALL_SAFE_FILES=original)
+            bundle = SimpleNamespace(ALL_SAFE_FILES=[r"DirectX11\DLLMainHook.cpp"])
+            prep = ModuleType("omg.core.source_prep")
+            prep.describe = lambda path: {"label": "[official] official-vcpkg · 1.4.5",
+                                          "hook": r"DirectX11\DllMain.cpp",
+                                          "notes": [], "ready": True, "blockers": []}
             loader = ModuleType("omg.core.ritual_loader")
             loader.load_ritual_bundle = Mock(return_value=bundle)
-            omg = ModuleType("omg")
-            core = ModuleType("omg.core")
-            omg.core, core.ritual_loader = core, loader
+            omg, core = ModuleType("omg"), ModuleType("omg.core")
+            omg.core, core.ritual_loader, core.source_prep = core, loader, prep
             service = BuildService.__new__(BuildService)
             service.a = SimpleNamespace(project_dir_for=lambda v: str(root))
+            service.options = {"project": "1.4.5"}
+            service._source_cache = {}
             with patch.dict(sys.modules, {"omg": omg, "omg.core": core,
-                                          "omg.core.ritual_loader": loader}):
-                patched = service._prepare_injection("1.4.0", True)
-                self.assertIsNotNone(patched)
-                self.assertEqual(bundle.ALL_SAFE_FILES[0], r"DirectX11\DllMain.cpp")
-                self.assertEqual(original[0], r"DirectX11\DLLMainHook.cpp")
-                _, saved = patched
-                bundle.ALL_SAFE_FILES = saved
-                self.assertEqual(bundle.ALL_SAFE_FILES[0], r"DirectX11\DLLMainHook.cpp")
+                                          "omg.core.ritual_loader": loader,
+                                          "omg.core.source_prep": prep}):
+                info = service.source()
+                self.assertFalse(info["injector"]["supported"])
+                self.assertIn("深度注入不可用", info["injector"]["note"])
+                self.assertIn(info["injector"]["note"], info["notes"])
+                # 第二次读取命中缓存，不再重复识别
+                self.assertIs(info, service.source())
+
+                bundle.ALL_SAFE_FILES = [r"DirectX11\DllMain.cpp"]
+                service._source_cache.clear()
+                self.assertTrue(service.source()["injector"]["supported"])
 
     def test_only_successful_compile_persists_artifact_as_ritual_target(self):
         with tempfile.TemporaryDirectory() as temp:

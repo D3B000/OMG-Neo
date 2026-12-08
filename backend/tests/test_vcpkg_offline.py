@@ -1,0 +1,175 @@
+"""官方版 vcpkg 离线依赖：来源辨别 + 库布置 + restore-deps guard（A+B）。
+
+场景：XXMI 官方 1.4.5 把静态库改成 vcpkg 动态恢复，tag 归档 ZIP 无 .git，
+restore-deps.ps1 第一步 git submodule sync 必挂（MSB3073）。fork 版自带
+ThirdPartyLibs/*-lib，布局不同——两套方案必须先辨别来源再适配。
+"""
+import tempfile
+import unittest
+from pathlib import Path
+
+from omg.core import source_prep
+
+
+class VcpkgOfflineTests(unittest.TestCase):
+    def _make_project(self, root: Path, *, flavor: str, with_restore: bool = True):
+        entry = root / "DirectX11" / "DirectX11.vcxproj"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text("<Project />", encoding="utf-8")
+        if with_restore:
+            tools = root / "tools"
+            tools.mkdir(exist_ok=True)
+            (tools / "restore-deps.ps1").write_text(
+                '[CmdletBinding()]\nparam(\n    [string]$VcpkgRoot,\n    [switch]$Force\n)\n'
+                '$ErrorActionPreference = "Stop"\n'
+                'git submodule sync --recursive\n',
+                encoding="utf-8")
+        return root
+
+    def _make_pool(self, work: Path):
+        pool = work / source_prep.SHARED_LIBS
+        for name, rel in source_prep._SHARED_LIB_PATHS.items():
+            path = pool / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"MOCKLIB" + name.encode("ascii"))
+        # 头文件：WICTextureLoader.h 是 CommandList.h 的必需项
+        dtk = pool / "DirectXTK-lib" / "x64-windows-static" / "include" / "directxtk"
+        dtk.mkdir(parents=True, exist_ok=True)
+        (dtk / "WICTextureLoader.h").write_text("// mock\n", encoding="utf-8")
+        return pool
+
+    def test_source_flavor_official_vs_fork(self):
+        self.assertEqual(source_prep.source_flavor("XXMI-Libs-Package-1.4.5"), "official")
+        self.assertEqual(source_prep.source_flavor("XXMI-Libs-Package-Forked-2.0.0"), "fork")
+        # 大小写不敏感
+        self.assertEqual(source_prep.source_flavor("XXMI-Libs-Package-forked-1.3.4"), "fork")
+
+    def test_official_stages_libs_and_patches_restore(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            pool = self._make_pool(work)
+            root = self._make_project(work / "project" / "XXMI-Libs-Package-1.4.5",
+                                      flavor="official")
+            self.assertTrue(source_prep.is_official(str(root)))
+            self.assertTrue(source_prep.needs_vcpkg_stage(str(root)))
+            self.assertTrue(source_prep.needs_restore_patch(str(root)))
+
+            result = source_prep.prepare_source(str(root))
+            self.assertTrue(result.ok)
+            self.assertTrue(result.vcpkg_staged)
+            self.assertTrue(result.restore_patched)
+            self.assertEqual(result.flavor, "official")
+            self.assertIn("vcpkg", result.detail)
+
+            # 库被布置成 vcpkg-installed 布局
+            for name in source_prep.VCPKG_LIBS:
+                target = root / source_prep.VCPKG_REL / name
+                self.assertTrue(target.is_file(), f"缺库 {target}")
+                self.assertEqual(target.read_bytes(), (pool / source_prep._SHARED_LIB_PATHS[name]).read_bytes())
+
+            # guard 已插入且幂等
+            text = (root / "tools" / "restore-deps.ps1").read_text(encoding="utf-8")
+            self.assertIn(source_prep._RESTORE_GUARD, text)
+            self.assertLess(text.index(source_prep._RESTORE_GUARD), text.index("git submodule sync"))
+
+            again = source_prep.prepare_source(str(root))
+            self.assertFalse(again.changed)
+            self.assertFalse(again.vcpkg_staged)
+            self.assertFalse(again.restore_patched)
+            self.assertTrue(again.ok)
+
+    def test_fork_never_touched_by_vcpkg_patch(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            pool = self._make_pool(work)
+            root = self._make_project(work / "project" / "XXMI-Libs-Package-Forked-2.0.0",
+                                      flavor="fork")
+            # fork 即使有 restore-deps.ps1 与缺库，也不应触发官方版补丁
+            self.assertFalse(source_prep.is_official(str(root)))
+            self.assertFalse(source_prep.needs_vcpkg_stage(str(root)))
+            self.assertFalse(source_prep.needs_restore_patch(str(root)))
+            result = source_prep.prepare_source(str(root))
+            self.assertFalse(result.vcpkg_staged)
+            self.assertFalse(result.restore_patched)
+            self.assertFalse((root / source_prep.VCPKG_REL).exists())
+            self.assertNotIn(source_prep._RESTORE_GUARD,
+                             (root / "tools" / "restore-deps.ps1").read_text(encoding="utf-8"))
+
+    def test_missing_pool_leaves_build_blocked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            root = self._make_project(work / "project" / "XXMI-Libs-Package-1.4.5",
+                                      flavor="official")
+            # 没有公共池：vcpkg 补丁无法生效，ready 必须为 False 阻止构建
+            self.assertFalse(source_prep.needs_vcpkg_stage(str(root)))
+            self.assertFalse(source_prep.stage_vcpkg_libs(str(root)))
+            self.assertTrue(source_prep.needs_restore_patch(str(root)))
+            result = source_prep.prepare_source(str(root))
+            self.assertFalse(result.ready)
+            self.assertFalse(result.ok)
+            self.assertIn("vcpkg", result.detail)
+
+
+    def test_detect_build_profile_by_structure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            official = self._make_project(work / "project" / "XXMI-Libs-Package-1.4.5",
+                                          flavor="official")
+            (official / "vcpkg.json").write_text("{}", encoding="utf-8")
+            (official / ".gitmodules").write_text('[submodule "d3d12"]\n', encoding="utf-8")
+            entry = official / "DirectX11" / "DirectX11.vcxproj"
+            entry.write_text(entry.read_text(encoding="utf-8") + "<d3d12 />", encoding="utf-8")
+            for rel in ("ThirdPartyLibs/d3d12", "ThirdPartyLibs/utfcpp"):
+                d = official / rel
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "keep.h").write_text("// submodule\n", encoding="utf-8")
+
+            profile = source_prep.detect_build_profile(str(official))
+            self.assertEqual(profile.flavor, "official")
+            self.assertEqual(profile.name, "official-vcpkg")
+            self.assertTrue(profile.vcpkg)
+            self.assertTrue(profile.d3d12)
+            self.assertFalse(profile.vulkan)
+            self.assertFalse(profile.requires_full_clone)
+
+            # 空 submodule（tag ZIP 的典型形态）→ 必须要求完整 Git clone
+            (official / "ThirdPartyLibs" / "d3d12" / "keep.h").unlink()
+            self.assertTrue(source_prep.detect_build_profile(str(official)).requires_full_clone)
+
+            fork = self._make_project(work / "fork-project" / "XXMI-Libs-Package-Forked-2.0.0",
+                                      flavor="fork", with_restore=False)
+            fentry = fork / "DirectX11" / "DirectX11.vcxproj"
+            fentry.write_text(fentry.read_text(encoding="utf-8") + "<vulkan />", encoding="utf-8")
+            for name in ("MinHook-lib", "pcre2-lib", "DirectXTK-lib", "DirectXTex-lib"):
+                (fork / "ThirdPartyLibs" / name).mkdir(parents=True, exist_ok=True)
+            fp = source_prep.detect_build_profile(str(fork))
+            self.assertEqual(fp.flavor, "fork")
+            self.assertEqual(fp.name, "fork-bundled")
+            self.assertTrue(fp.bundled_libs)
+            self.assertFalse(fp.vcpkg)
+            self.assertTrue(fp.vulkan)
+            self.assertFalse(fp.d3d12)
+
+    def test_official_zip_submodule_blocks_build(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            self._make_pool(work)
+            root = self._make_project(work / "project" / "XXMI-Libs-Package-1.4.5",
+                                      flavor="official")
+            (root / ".gitmodules").write_text('[submodule "d3d12"]\n', encoding="utf-8")
+            (root / "ThirdPartyLibs" / "d3d12").mkdir(parents=True, exist_ok=True)
+            (root / "ThirdPartyLibs" / "utfcpp").mkdir(parents=True, exist_ok=True)
+
+            result = source_prep.prepare_source(str(root))
+            self.assertFalse(result.ready)
+            self.assertFalse(result.ok)
+            self.assertTrue(result.submodules_pending)
+            self.assertEqual(result.profile, "official-vcpkg")
+            self.assertIn("完整 Git clone", result.detail)
+            # 库/脚本补丁本身仍应完成，不能因为 submodule 门禁而跳过
+            self.assertTrue(result.vcpkg_staged)
+            self.assertTrue(result.restore_patched)
+
+
+if __name__ == "__main__":
+    unittest.main()

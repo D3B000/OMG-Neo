@@ -55,6 +55,7 @@ class BuildService:
         self.releases = []
         self.environment = {}
         self.plans = {}
+        self._source_cache = {}
 
     @staticmethod
     def atomic(path, value):
@@ -72,6 +73,7 @@ class BuildService:
                 raise ValueError("仪式选项无效")
         if "project" in patch and patch["project"] != self.options["project"]:
             self.environment = {}
+            self._source_cache.clear()
         self.options.update(patch)
         self.atomic(self.preferences, self.options)
         return self.state()
@@ -82,6 +84,7 @@ class BuildService:
         return {"options": dict(self.options), "projects": self.a.list_project_versions(),
                 "releases": [{"tag": r["tag"], "version": r["version"]} for r in self.releases],
                 "environment": self.environment, "workspace": str(self.root),
+                "source": self.source(),
                 "capabilities": {"build": callable(getattr(bundle, "run_build", None)),
                                  "ritual": [bundle is not None and Path(self.a.UPX_EXE).is_file(),
                                             bundle is not None, bundle is not None and Path(self.a.DIVERSIFIER_DLL).is_file()]},
@@ -123,73 +126,68 @@ class BuildService:
             raise ValueError(f"源码预处理失败：{result.detail}")
 
     def _build_readiness(self, version, report):
-        """Return ``(ready, text)`` for the build gate.
+        """构建门禁：``(ready, text)``。
 
-        XXMI-Libs-Package 1.4.0 references its static libs through
-        ``$(SolutionDir)``.  ``build_env`` does not expand MSBuild macros, so
-        it reports those libs as missing even though they are present.  Only
-        that exact false positive is tolerated; every other blocker still
-        stops the build.
+        ``$(SolutionDir)`` 已由 :mod:`omg.core.build_env` 展开成源码根后再做
+        存在性判断（见 ``build_env._expand_msbuild_macros``），所以这里不再对
+        「宏路径误报」开后门：任何 ``project.libs`` 阻塞都意味着链接期真的会
+        报 LNK1104，放行只会把失败推迟到 MSBuild。
         """
-        text = report.to_tip_text(180)
-        if report.ready:
-            return True, text
-        blockers = list(getattr(report, "blockers", []))
-        macro = [item for item in blockers
-                 if getattr(item, "key", "") == "project.libs"
-                 and "$(SolutionDir)" in (getattr(item, "detail", "") or "")]
-        if not macro or len(macro) != len(blockers):
-            return False, text
-        root = Path(self.a.project_dir_for(version)) if version else None
-        if root is None or not root.is_dir():
-            return False, text
-        names = set()
-        for item in macro:
-            names.update(name.lower() for name in
-                         re.findall(r"[A-Za-z0-9_.-]+\.lib", getattr(item, "detail", "") or ""))
-        if not names:
-            return False, text
-        present = {path.name.lower() for path in root.rglob("*.lib")}
-        if not names <= present:
-            return False, text
-        return True, text + "；已忽略 $(SolutionDir) 宏路径误报"
+        return bool(report.ready), report.to_tip_text(180)
 
-    def _prepare_injection(self, version, optimize):
-        """Retarget the compiled injector for 1.4.0's ``DllMain.cpp``.
+    def source(self, version=None):
+        """只读的「源码识别 + 构建策略」摘要（带缓存，供 UI / 日志展示）。
 
-        The bundle hardcodes ``DirectX11\\DLLMainHook.cpp`` as the mandatory
-        injection target.  1.4.0 renamed that file to ``DllMain.cpp``, so the
-        module-level safe-file list is patched for this build only.  2.0.0's
-        missing anchors are handled by ``source_prep`` instead: the compiled
-        injector ignores safe-file edits for its mandatory target, so the
-        source itself must carry the anchors.  Returns ``(bundle,
-        original_files)`` when patched, else ``None``.
+        flavor / profile / 工具集 / 依赖方案来自 :func:`omg.core.source_prep.describe`；
+        ``injector`` 是后端补充的一项：仪式包的注入白名单是**编译期常量**
+        （改模块属性无效，实测 ``run_build`` 仍读内置清单），所以只能判断本版本
+        的 hook 文件是否在清单里，并如实告知深度注入是否可用。
         """
-        if not optimize or not version:
-            return None
+        version = self.options["project"] if version is None else version
+        if not version:
+            return {"label": "未选择源码工程", "ready": False,
+                    "blockers": [], "notes": []}
+        cache = getattr(self, "_source_cache", None)
+        if cache is None:
+            cache = self._source_cache = {}
+        if version in cache:
+            return cache[version]
+
         try:
-            from omg.core.ritual_loader import load_ritual_bundle
-        except ImportError:
-            return None
-        bundle = load_ritual_bundle()
-        original = getattr(bundle, "ALL_SAFE_FILES", None)
-        if original is None:
-            return None
-        root = Path(self.a.project_dir_for(version))
-        if (root / "DirectX11" / "DLLMainHook.cpp").is_file():
-            return None
-        if not (root / "DirectX11" / "DllMain.cpp").is_file():
-            return None
+            from omg.core import source_prep
+            info = source_prep.describe(str(self.a.project_dir_for(version)))
+        except Exception as exc:  # noqa: BLE001 - 识别失败不能拖垮状态查询
+            info = {"label": "识别失败", "ready": False, "blockers": [str(exc)],
+                    "notes": []}
 
-        def norm(value):
-            return str(value).replace("/", "\\")
-
-        updated = [r"DirectX11\DllMain.cpp" if norm(item) == r"DirectX11\DLLMainHook.cpp" else item
-                   for item in original]
-        if [norm(item) for item in updated] == [norm(item) for item in original]:
-            return None
-        bundle.ALL_SAFE_FILES = updated
-        return bundle, original
+        hook = str(info.get("hook") or "")
+        supported = False
+        bundle_missing = False
+        if hook:
+            try:
+                from omg.core.ritual_loader import load_ritual_bundle
+                bundle = load_ritual_bundle()
+            except Exception:  # noqa: BLE001 - 包缺失按「不可用」处理
+                bundle = None
+            if bundle is None:
+                bundle_missing = True
+            else:
+                files = {str(item).replace("/", "\\")
+                         for item in (getattr(bundle, "ALL_SAFE_FILES", None) or [])}
+                supported = hook.replace("/", "\\") in files
+        if supported:
+            note = ""
+        elif bundle_missing:
+            note = "构建模块不可用（缺少 ritual_bundle.pyd），无法注入"
+        elif hook:
+            note = "注入器未包含该 hook 文件，深度注入不可用（仅随机文件注入）"
+        else:
+            note = "未找到 hook 文件，深度注入不可用"
+        info["injector"] = {"target": hook, "supported": supported, "note": note}
+        if note:
+            info.setdefault("notes", []).append(note)
+        cache[version] = info
+        return info
 
     def record(self, kind, source):
         path = self.root / kind / "d3d11.dll"
@@ -263,7 +261,6 @@ class BuildService:
                 ok, message = a.download_and_extract(release, sink_factory(worker), should_cancel=worker.cancel.is_set)
                 if ok:
                     self.select({"project": release["version"]})
-                    self.environment = {}
             checked(ok, message)
         elif action == "environment":
             version = options["project"]
@@ -286,13 +283,13 @@ class BuildService:
                 self.environment = {"ready": ready, "text": detail}
                 if not ready:
                     raise ValueError(detail)
-                injection = self._prepare_injection(version, options["optimize"])
-                try:
-                    ok, info = a.build_project(version, options["optimize"], callback=text)
-                finally:
-                    if injection:
-                        bundle, original_files = injection
-                        bundle.ALL_SAFE_FILES = original_files
+                # 识别结果只读展示：深度注入是否可用由 source() 判定并记进 notes；
+                # 这里不再改 bundle.ALL_SAFE_FILES（编译期常量，改了也不生效）。
+                profile = self.source(version)
+                if (options["optimize"] and text
+                        and not profile.get("injector", {}).get("supported", True)):
+                    text(profile["injector"].get("note", "深度注入不可用"))
+                ok, info = a.build_project(version, options["optimize"], callback=text)
                 checked(ok, info)
                 self.record("artifact", version)
                 self.select({"target": str(Path(a.ARTIFACT_DLL).absolute())})
