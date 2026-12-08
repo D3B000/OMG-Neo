@@ -70,6 +70,33 @@ class BuildEnvironmentTests(unittest.TestCase):
                     self.assertNotIn("http_proxy", os.environ)
                 self.assertEqual(os.environ.get("http_proxy"), "only-lower")
 
+    def test_temp_mixed_slash_normalized_and_restored(self):
+        # Flutter 注入的 '<dataRoot>/temp' 混用斜杠，编译期须规范为反斜杠，
+        # 否则 cl.exe 的 LTCG _CL_*.gl 中间文件报 C1083 Invalid argument。
+        mixed = r"G:\ObjNotFound\Tool4game\OMG-Neo/AppData/temp"
+        scoped = {"TEMP": mixed, "TMP": mixed, "HTTP_PROXY": "unused"}
+        with patch.dict(os.environ, scoped):
+            os.environ.pop("http_proxy", None)
+            os.environ.pop("https_proxy", None)
+            with patch.object(alchemy.shutil, "which", return_value="cmake"), \
+                 patch.object(alchemy, "_vs_cmake_dir", return_value=""):
+                with alchemy._build_environment() as info:
+                    self.assertEqual(sorted(info["paths_normalized"]), ["TEMP", "TMP"])
+                    self.assertEqual(os.environ["TEMP"], os.path.normpath(mixed))
+                    self.assertEqual(os.environ["TMP"], os.path.normpath(mixed))
+                    self.assertNotIn("/", os.environ["TEMP"])
+                self.assertEqual(os.environ["TEMP"], mixed)
+                self.assertEqual(os.environ["TMP"], mixed)
+
+    def test_temp_native_path_left_untouched(self):
+        native = r"G:\ObjNotFound\Tool4game\OMG-Neo\AppData\temp"
+        with patch.dict(os.environ, {"TEMP": native, "TMP": native}):
+            with patch.object(alchemy.shutil, "which", return_value="cmake"), \
+                 patch.object(alchemy, "_vs_cmake_dir", return_value=""):
+                with alchemy._build_environment() as info:
+                    self.assertEqual(info["paths_normalized"], [])
+                    self.assertEqual(os.environ["TEMP"], native)
+
     def test_vs_cmake_dir_from_msbuild_install_root(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "VS"

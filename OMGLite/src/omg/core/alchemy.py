@@ -741,8 +741,10 @@ def _vs_cmake_dir() -> str:
 
 @contextmanager
 def _build_environment():
-    """编译期临时修正环境：注入 VS 内 cmake 到 PATH + 去掉大小写重复的代理变量。
+    """编译期临时修正环境：规范 TEMP 路径 + 注入 cmake PATH + 清理代理变量。
 
+    - Flutter 把 TEMP/TMP 设为 ``<dataRoot>/temp``（混合斜杠），MSVC cl.exe 的
+      LTCG 中间文件 ``_CL_*.gl`` 会报 ``C1083 Invalid argument``；规范为原生分隔符。
     - MSBuild(.NET Framework) 遇到 ``HTTP_PROXY`` 与 ``http_proxy`` 同时存在会报
       MSB6001；保留大写、临时删掉小写。
     - fork 2.1.x 的 FetchContent 依赖 cmake；系统 PATH 没有时前置 VS 自带的那份。
@@ -750,7 +752,20 @@ def _build_environment():
     修改只覆盖本次编译，退出时恢复，避免污染 backend 长驻进程的全局环境。
     """
     saved: dict = {}
-    info = {"cmake_path": "", "proxies_cleaned": []}
+    info = {"cmake_path": "", "proxies_cleaned": [], "paths_normalized": []}
+
+    if os.name == "nt":
+        # Flutter 启动 backend 时把 TEMP/TMP 设为 '<dataRoot>/temp'，dataRoot 是
+        # 反斜杠 Windows 路径，拼出的混合斜杠会让 MSVC cl.exe 在 LTCG 下生成
+        # _CL_*.gl 中间文件失败（C1083: Invalid argument）。规范化为原生分隔符。
+        for key in ("TEMP", "TMP"):
+            value = os.environ.get(key)
+            if value and "/" in value:
+                normalized = os.path.normpath(value)
+                if normalized != value:
+                    saved[key] = value
+                    os.environ[key] = normalized
+                    info["paths_normalized"].append(key)
 
     if os.name == "nt" and not shutil.which("cmake"):
         cmake_dir = _vs_cmake_dir()
