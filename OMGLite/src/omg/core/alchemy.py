@@ -41,6 +41,7 @@ import re
 import sys
 import random
 import shutil
+from contextlib import contextmanager
 import importlib
 import importlib.machinery
 import importlib.util
@@ -707,6 +708,81 @@ def detect_builder():
         return None
 
 
+def _vs_cmake_dir() -> str:
+    """定位 VS 内置 CMake 的 bin 目录，找不到返回空串。
+
+    fork 2.1.x 的 SafetyHook.targets 在 ClCompile 前跑 cmake FetchContent，
+    但 VS 自带 cmake 不在系统 PATH；先用 MSBuild 安装根推导（覆盖非默认安装），
+    再兜底常见 VS 安装路径。
+    """
+    try:
+        msbuild, _ = build_env.locate_msbuild()
+        if msbuild:
+            root = build_env._install_root(msbuild)
+            candidate = os.path.join(root, "Common7", "IDE", "CommonExtensions",
+                                     "Microsoft", "CMake", "CMake", "bin")
+            if os.path.isfile(os.path.join(candidate, "cmake.exe")):
+                return candidate
+    except Exception:
+        pass
+    for base in (r"C:\Program Files\Microsoft Visual Studio",
+                 r"C:\Program Files (x86)\Microsoft Visual Studio"):
+        if not os.path.isdir(base):
+            continue
+        for version_dir in sorted(os.listdir(base), reverse=True):
+            for sku in ("Community", "Professional", "Enterprise", "BuildTools"):
+                candidate = os.path.join(base, version_dir, sku, "Common7", "IDE",
+                                         "CommonExtensions", "Microsoft", "CMake",
+                                         "CMake", "bin")
+                if os.path.isfile(os.path.join(candidate, "cmake.exe")):
+                    return candidate
+    return ""
+
+
+@contextmanager
+def _build_environment():
+    """编译期临时修正环境：注入 VS 内 cmake 到 PATH + 去掉大小写重复的代理变量。
+
+    - MSBuild(.NET Framework) 遇到 ``HTTP_PROXY`` 与 ``http_proxy`` 同时存在会报
+      MSB6001；保留大写、临时删掉小写。
+    - fork 2.1.x 的 FetchContent 依赖 cmake；系统 PATH 没有时前置 VS 自带的那份。
+
+    修改只覆盖本次编译，退出时恢复，避免污染 backend 长驻进程的全局环境。
+    """
+    saved: dict = {}
+    info = {"cmake_path": "", "proxies_cleaned": []}
+
+    if os.name == "nt" and not shutil.which("cmake"):
+        cmake_dir = _vs_cmake_dir()
+        if cmake_dir:
+            saved["PATH"] = os.environ.get("PATH")
+            os.environ["PATH"] = cmake_dir + os.pathsep + (saved["PATH"] or "")
+            info["cmake_path"] = cmake_dir
+
+    for lower, upper in (("http_proxy", "HTTP_PROXY"),
+                         ("https_proxy", "HTTPS_PROXY")):
+        # Windows 的 os.environ 大小写不敏感，两种写法指向同一项：
+        # 只要任一形式存在就移除，避免 MSBuild 子进程收到大小写重复的代理变量。
+        #  POSIX 上若真的同时存在，则只删小写、保留大写。
+        if lower in os.environ:
+            saved[lower] = os.environ[lower]
+            del os.environ[lower]
+            info["proxies_cleaned"].append(lower)
+        elif upper in os.environ:
+            saved[upper] = os.environ[upper]
+            del os.environ[upper]
+            info["proxies_cleaned"].append(upper)
+
+    try:
+        yield info
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 def build_project(version: str, optimize: bool = False,
                   callback: Optional[Callable[[str, int], None]] = None) -> tuple:
     """编译 project/XXMI-Libs-Package-<version>，产物落到 artifact/。
@@ -739,12 +815,17 @@ def build_project(version: str, optimize: bool = False,
     if not prep.ok:
         return False, f"源码预处理失败：{prep.detail}"
 
-    return bundle.run_build(
-        output_dir=ARTIFACT_DIR,
-        callback=callback,
-        project_root=root,
-        inject=bool(optimize),
-    )
+    with _build_environment() as env_info:
+        if env_info["cmake_path"]:
+            logger.info("编译环境: 注入 VS 内置 cmake PATH = %s", env_info["cmake_path"])
+        if env_info["proxies_cleaned"]:
+            logger.info("编译环境: 临时移除重复小写代理变量 %s", env_info["proxies_cleaned"])
+        return bundle.run_build(
+            output_dir=ARTIFACT_DIR,
+            callback=callback,
+            project_root=root,
+            inject=bool(optimize),
+        )
 
 
 def run_env_check(version: str = "", optimize: bool = False):
