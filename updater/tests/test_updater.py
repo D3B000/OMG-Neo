@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from argparse import Namespace
+from contextlib import redirect_stdout
+from dataclasses import replace
+import io
 import hashlib
 import json
 import os
@@ -17,7 +21,8 @@ sys.path.insert(0, str(ROOT))
 from engine import (MANIFEST, UpdateError, Updater, digest, inspect_package,
                     preview_payload, validate_payload, write_manifest)
 from platform_ops import exclusive_lock, running_processes
-from sources import GitHubSource, Release, same_version
+from headless import EXIT_ERROR, EXIT_OK, EXIT_UPDATE, run as run_headless
+from sources import GitHubSource, Release, release_path, same_version
 
 
 def pe(tag=b''):
@@ -542,6 +547,131 @@ Updater(Path(sys.argv[1]), progress, process_check=lambda _: []).apply(Path(sys.
     def test_process_scanner_finds_own_python(self):
         found = running_processes(Path(sys.executable).parent)
         self.assertTrue(any(f'PID {os.getpid()}' in item for item in found))
+
+
+class HeadlessTests(unittest.TestCase):
+    class FakeSource:
+        def __init__(self, release, release_zip, calls):
+            self.release, self.release_zip, self.calls = release, release_zip, calls
+            self.package = None
+
+        def check_latest(self, configuration='Release'):
+            self.calls.append('check')
+            return self.release
+
+        def fetch_release(self, release, destination):
+            self.calls.append('fetch')
+            path = release_path(release, destination)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self.release_zip.read_bytes())
+            return path
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='neo-headless-tests-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.target = self.root / 'installed'
+        self.source = self.root / 'release'
+        payload(self.target, b'old')
+        payload(self.source, b'new')
+        (self.target / 'AppData').mkdir()
+        write_manifest(self.source, '0.0.2+1', 'Release')
+        self.release_zip = self.root / 'release.zip'
+        archive(self.source, self.release_zip)
+        self.checksum = digest(self.release_zip)
+        self.release = Release(
+            'v0.0.2', 'Release', 'OMG-Neo-v0.0.2.zip', self.checksum,
+            'https://github.com/D3B000/OMG-Neo/releases/download/v0.0.2/OMG-Neo-v0.0.2.zip',
+            self.release_zip.stat().st_size, 'api')
+        self.calls = []
+
+    def deps(self, process_check=lambda _: []):
+        return {
+            'source_factory': lambda **kwargs: self.FakeSource(
+                self.release, self.release_zip, self.calls),
+            'updater_factory': lambda target, progress=None: Updater(
+                target, progress, process_check=process_check),
+            'now': lambda: 1000.0,
+            'sleep': lambda _: None,
+        }
+
+    def run_headless(self, deps=None, **overrides):
+        arguments = dict(install_dir=str(self.target), package='', sha256='',
+                         check=False, download=False, apply=False, yes=False,
+                         silent=True, force_check=False, wait_for_exit=0)
+        arguments.update(overrides)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = run_headless(Namespace(**arguments), **(deps or self.deps()))
+        return code, json.loads(output.getvalue().strip().splitlines()[-1])
+
+    def test_check_is_cached_and_reports_available(self):
+        code, result = self.run_headless(check=True)
+        self.assertEqual(code, EXIT_UPDATE)
+        self.assertEqual(result['status'], 'available')
+        self.assertEqual(result['sha256'], self.checksum)
+        self.assertEqual(self.calls, ['check'])
+        code, result = self.run_headless(check=True)
+        self.assertEqual(code, EXIT_UPDATE)
+        self.assertEqual(self.calls, ['check'])
+        code, result = self.run_headless(check=True, force_check=True)
+        self.assertEqual(code, EXIT_UPDATE)
+        self.assertEqual(self.calls, ['check', 'check'])
+
+    def test_download_reuses_verified_cached_package(self):
+        downloads = self.target.parent / f'.{self.target.name}.updates' / 'downloads'
+        downloads.mkdir(parents=True, exist_ok=True)
+        release_path(self.release, downloads).write_bytes(self.release_zip.read_bytes())
+        code, result = self.run_headless(download=True)
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(result['status'], 'ready')
+        self.assertTrue(result['verified'])
+        self.assertEqual(self.calls, ['check'])
+
+    def test_unverified_package_cannot_be_installed_unattended(self):
+        self.release = replace(self.release, sha256='', size=0, source='html')
+        code, result = self.run_headless(download=True)
+        self.assertEqual(code, EXIT_OK)
+        self.assertFalse(result['verified'])
+        code, result = self.run_headless(apply=True, yes=True)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn('SHA-256', result['error'])
+        self.assertEqual((self.target / 'omg_neo.exe').read_bytes(), pe(b'old'))
+
+    def test_apply_requires_explicit_yes(self):
+        self.run_headless(download=True)
+        code, result = self.run_headless(apply=True)
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn('--yes', result['error'])
+
+    def test_download_then_unattended_apply(self):
+        code, result = self.run_headless(download=True)
+        self.assertEqual(result['status'], 'ready')
+        code, result = self.run_headless(apply=True, yes=True)
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(result['status'], 'installed')
+        self.assertEqual((self.target / 'omg_neo.exe').read_bytes(), pe(b'new'))
+        self.assertEqual((Path(result['backup']) / 'omg_neo.exe').read_bytes(), pe(b'old'))
+        self.assertTrue((self.target / 'AppData').is_dir())
+
+    def test_wait_for_exit_polls_before_apply(self):
+        self.run_headless(download=True)
+        checks = [['omg_neo.exe (PID 1)'], []]
+        code, result = self.run_headless(
+            deps=self.deps(process_check=lambda _: checks.pop(0) if checks else []),
+            apply=True, yes=True, wait_for_exit=5)
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(checks, [])
+        self.assertEqual((self.target / 'omg_neo.exe').read_bytes(), pe(b'new'))
+
+    def test_wait_for_exit_timeout_keeps_old_program(self):
+        self.run_headless(download=True)
+        code, result = self.run_headless(
+            deps=self.deps(process_check=lambda _: ['omg_neo.exe (PID 1)']),
+            apply=True, yes=True, wait_for_exit=0.1)
+        self.assertEqual(code, 3)
+        self.assertEqual(result['status'], 'timeout')
+        self.assertEqual((self.target / 'omg_neo.exe').read_bytes(), pe(b'old'))
 
 
 if __name__ == '__main__':

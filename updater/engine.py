@@ -533,6 +533,20 @@ class Updater:
             raise UpdateError(f'目标和备份均不存在，请保留现场手动恢复：{work}')
 
 
+def installed_version(root: Path) -> str:
+    """Read only the tiny local manifest; unlike validate_payload it never hashes the install."""
+    safe_program(root)
+    manifest = root / MANIFEST
+    if not manifest.is_file():
+        return ''
+    if manifest.stat().st_size > 16 * 1024**2:
+        raise UpdateError('更新清单过大。')
+    data = json.loads(manifest.read_text(encoding='utf-8-sig'))
+    if data.get('schema') != 1 or data.get('product') != 'OMG-Neo':
+        raise UpdateError('更新清单产品、格式或模式不匹配。')
+    return str(data.get('version') or '')
+
+
 def preview_payload(package: Package) -> dict:
     """Read only the optional tiny manifest for the review screen; apply revalidates everything."""
     with zipfile.ZipFile(package.path) as bundle:

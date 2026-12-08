@@ -1,6 +1,6 @@
 # OMG-Neo TUI Updater
 
-随 OMG-Neo 完整包分发的 Windows x64 终端更新器，支持 GitHub 最新版本下载和手动添加本地 ZIP。版本 0.0.1；不自动启动应用或游戏，不自动结束进程。直接运行安装根目录的 `OMG-Neo-Updater.exe`，无需从 Release 单独下载更新器。
+随 OMG-Neo（Flutter/Python 版）完整包分发的 Windows x64 终端更新器，支持 GitHub 最新版本下载和手动添加本地 ZIP。版本 0.0.1；不自动启动应用或游戏，不自动结束进程。直接运行安装根目录的 `OMG-Neo-Updater.exe`，无需从 Release 单独下载更新器。旧的 M3 安装与 Animibox 兼容包名仍可识别。
 
 ## 使用
 
@@ -26,7 +26,7 @@ D:/Tools/
 6. 菜单 **5** 再次显示操作内容，直接按回车开始更新；输入其他内容后回车取消。
 7. 成功后从原安装路径启动 OMG-Neo。旧版本备份不自动清理。
 
-可预填路径，仍须在 TUI 中确认：
+可预填路径，仍须在 TUI 中确认（无头模式例外，见下）：
 
 ```powershell
 & .\OMG-Neo-Updater.exe --install-dir 'D:\Tools\OMG-Neo' `
@@ -50,6 +50,8 @@ D:/Tools/
 `omg_neo/build_release.ps1` 会构建 updater，并将 `OMG-Neo-Updater.exe` 和 `.exe.sha256` 放入分发包根目录。更新器识别这些条目，校验 PE 与 SHA-256 后，暂存到 `.updater-pending/`，不覆盖正在执行的 updater。应用更新成功后，更新器自动退出，提示下次启动 OMG-Neo 完成交接。
 
 新版后端启动后，后台线程校验暂存哈希，静默将根目录的 updater 替换为新版并更新 SHA-256 文件。Windows 若报告旧 updater 仍占用文件，后台最多等待 60 秒；超时保留待更新文件，下次启动重试。不弹终端，不启动更新器，也不阻塞应用界面。此交接依赖包含 `backend/updater_handoff.py` 的新版后端；旧版应用不具备该能力。
+
+兼容规则：本版分发包名固定为 `OMG-Neo-Updater.exe`；更新器仍识别 `M3.exe` / `M3.Cli.exe` / `M3.Injector.exe` 旧布局，也接受 `Animibox-Updater.exe` 作为兼容包名。若待交接包使用兼容名，交接文件按该名字落到 `.updater-pending/`；Python 后端同时接受两个名字。
 
 `.updater-pending` 是保留的程序控制目录，由更新事务管理，禁止 ZIP 直接提供该目录。当前 updater 只支持在分发包根目录按标准文件名交接；不要放在 `backend` 或 `data` 内。
 
@@ -132,5 +134,32 @@ if ($LASTEXITCODE -ne 0) { throw 'Frozen updater integration failed' }
 直接复用 `OMGLite/src/omg/core/download.py`：系统代理／直连与 GitHub 镜像错峰竞争、TLS 证书校验、按网络缓存可用通道、自动重试和 Range 断点续传。构建脚本将这个共享模块打入独立 EXE，无需安装 OMG-Neo 后端依赖。
 
 本地版本来自 `update-manifest.json`，与最新 Release 标签比较时忽略 `v` 前缀；标签未提供 Flutter `+build` 时按主版本比较，双方都提供时也比较 build。同版本无需下载或更新。旧安装缺少清单时不能确认版本相同，因此继续下载并预览。本地 ZIP 菜单仍允许手动同版本重建。
+
+## 无头命令（P0）
+
+不进入 TUI，stdout 只输出一行 JSON，进度写 stderr，`--silent` 时进度只写日志。安装目录可用 `--install-dir` 指定；不指定时，冻结 EXE 会取自身所在目录，源码运行取当前目录。
+
+```powershell
+# 只检查；0=已最新，10=有更新，1=失败
+& .\OMG-Neo-Updater.exe --check --silent
+
+# 检查并预下载、校验到 .<安装目录名>.updates/downloads，结果写 self-update.json
+& .\OMG-Neo-Updater.exe --check --download --silent
+
+# 无人值守安装（P0 契约；退出应用后自行调用）
+& .\OMG-Neo-Updater.exe --apply --yes --silent --wait-for-exit 30
+```
+
+`--apply` 必须显式 `--yes`，且只接受已校验包：缓存来自 GitHub API 的 `digest` 与 `size` 双匹配，或 `--package` 配合 `--sha256`／相邻 `.sha256`。HTML 回退包没有 API digest，可以预下载，但不能无人值守安装；交互 TUI 的确认流程不变。`--wait-for-exit <秒>` 只轮询等待，不结束任何进程；超时退出码 3，程序保持原样。退出码 0 表示命令成功，`--check` 的 10 仅表示「有可用更新」。
+
+检查缓存写在安装目录旁的 `.安装目录名.updates/self-update.json`，6 小时内复用；`--force-check` 强制联网。缓存记录带 `source` 字段（`api` / `html`）和 `verified` 字段，供调用方判断是否允许自动安装。进度同时追加到同目录 `updater.log`。
+
+## 后台静默预下载（P1，仅 Flutter/Python 版）
+
+旧 Flutter/Python 后端启动时，在 `auto_check_update` 开启且存在冻结安装根目录的情况下，后台调用上面的 `--check --download --silent`，24 小时内只跑一次；失败只写事件，不弹窗、不阻塞界面。新协议方法为 `updates.selfPrepare`（`auto: true` 表示遵循 `auto_check_update`，`false` 表示手动强制检查），状态通过 `selfUpdate.state` 事件推送，也在 `hello` 快照的 `selfUpdate` 字段中返回。
+
+状态值：`idle` / `current` / `pending` / `ready` / `cached` / `error` / `unavailable`。`ready` 表示更新包已下载并校验，需退出应用后由用户运行 `OMG-Neo-Updater.exe` 安装；**本版没有自动安装、退出时交接或自动重启**，这些属于下一阶段。Flutter 侧只在右上角更新按钮的 tooltip 显示轻量提示。
+
+本版使用本地 TTL 缓存而不是 ETag：共享下载器 `fetch_json_api_smart` 未暴露请求头，修改它超出本次改动范围。
 
 下载保存在安装目录旁的 `.安装目录名.updates/downloads`，中断的 `.part` 文件可续传。发布 API 提供的 SHA-256 和资源大小用于核对下载，随后检查 ZIP、包内版本清单与 Release 标签及前端模式，再进入预览、回车确认和现有事务引擎。Release ZIP 必须包含有效版本清单；HTML 回退时没有 API 哈希，仍执行包结构和清单校验。

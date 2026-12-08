@@ -13,6 +13,8 @@ import threading
 import time
 
 UPDATER = 'OMG-Neo-Updater.exe'
+LEGACY_UPDATER = 'Animibox-Updater.exe'
+NAMES = (UPDATER, LEGACY_UPDATER)
 
 
 def _plain(path: Path):
@@ -54,9 +56,11 @@ def apply_pending_updater(install: Path, *, timeout=60, retry_delay=.25) -> bool
     """
     install = Path(install).absolute()
     pending = install / '.updater-pending'
-    metadata, incoming, target = pending / 'manifest.json', pending / UPDATER, install / UPDATER
-    for path in (metadata, incoming, target, install / (UPDATER + '.sha256')):
-        _plain(path)
+    metadata = pending / 'manifest.json'
+    _plain(metadata)
+    for name in NAMES:
+        for path in (pending / name, install / name, install / (name + '.sha256')):
+            _plain(path)
     if not metadata.is_file():
         return False
     with _lock(pending / '.lock'):
@@ -68,6 +72,13 @@ def apply_pending_updater(install: Path, *, timeout=60, retry_delay=.25) -> bool
         checksum = record.get('sha256', '')
         if record.get('schema') != 1 or not re.fullmatch('[a-f0-9]{64}', checksum):
             raise ValueError('Invalid updater handoff manifest')
+        # This build ships OMG-Neo-Updater.exe; Animibox-named packages are still
+        # accepted so a compatibility package can finish its own handoff.
+        active = next((name for name in NAMES if (pending / name).exists()), None)
+        if active is None:
+            active = next((name for name in NAMES if (install / name).is_file()
+                           and _digest(install / name) == checksum), UPDATER)
+        incoming, target = pending / active, install / active
         if incoming.exists():
             if _digest(incoming) != checksum:
                 raise ValueError('Pending updater checksum mismatch')
@@ -85,7 +96,7 @@ def apply_pending_updater(install: Path, *, timeout=60, retry_delay=.25) -> bool
         elif not target.is_file() or _digest(target) != checksum:
             raise ValueError('Pending updater payload is missing')
         # A crash after os.replace is harmless: next startup finishes the sidecar.
-        (install / (UPDATER + '.sha256')).write_text(f'{checksum}  {UPDATER}\n', encoding='ascii')
+        (install / (active + '.sha256')).write_text(f'{checksum}  {active}\n', encoding='ascii')
         metadata.unlink()
         return True
 

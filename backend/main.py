@@ -20,6 +20,7 @@ import uuid
 from settings_store import SettingsStore, DEFAULTS
 from ui_state import UiState, fetch_installed_release
 from backend_runtime import bootstrap
+from self_update import install_root, prepare as prepare_self_update, summary as self_update_summary
 
 
 def run_event_loop(app, should_close):
@@ -115,6 +116,20 @@ def serve(args):
                 traceback.print_exc(file=sys.stderr)
                 self.completed.emit({"error": str(exc)})
 
+    class SelfUpdateWorker(QThread):
+        done = Signal(dict)
+
+        def __init__(self, install, enabled):
+            super().__init__()
+            self.install, self.enabled = install, enabled
+
+        def run(self):
+            try:
+                result = prepare_self_update(self.install, enabled=self.enabled)
+            except Exception as error:
+                result = {"status": "error", "error": str(error)}
+            self.done.emit(result)
+
     class DownloadSink:
         class Emitter:
             def __init__(self, emit):
@@ -155,6 +170,8 @@ def serve(args):
             self._builds = None
             from bisect_service import BisectService
             self.bisect = BisectService(root, self.config)
+            self.self_install = install_root()
+            self.self_worker = None
 
         @property
         def resources(self):
@@ -184,7 +201,8 @@ def serve(args):
             return {**self.config.snapshot(), "versions": self.versions(),
                     "resourceSearchScope": ui.scope,
                     "launchState": self.launch_state, "launchDetail": self.launch_detail,
-                    "activeTask": self.task_id, "eventSeq": self.seq, "bisectActive": self.bisect.active}
+                    "activeTask": self.task_id, "eventSeq": self.seq, "bisectActive": self.bisect.active,
+                    "selfUpdate": self_update_summary(self.self_install)}
 
         def schedule_ini(self):
             now = time.monotonic()
@@ -390,6 +408,26 @@ def serve(args):
             from cache_service import CacheService
             return CacheService(root).run(clear=clear, progress=progress)
 
+        def start_self_update(self, auto=False):
+            if self.self_worker and self.self_worker.isRunning():
+                return {"status": "running"}
+            if not self.self_install:
+                return {"status": "unavailable"}
+            enabled = not auto or bool(self.config.get("auto_check_update", False))
+            worker = SelfUpdateWorker(self.self_install, enabled)
+            self.self_worker = worker
+            worker.done.connect(self.self_update_done)
+            worker.start()
+            return {"status": "started"}
+
+        @Slot(dict)
+        def self_update_done(self, data):
+            worker = self.self_worker
+            self.self_worker = None
+            if worker is not None:
+                worker.deleteLater()
+            self.emit_event("selfUpdate.state", data)
+
         def handle(self, method, params):
             if self.closing and method != "shutdown":
                 raise ValueError("后端正在收尾")
@@ -397,6 +435,8 @@ def serve(args):
                 if params.get("protocol", 1) != 1:
                     raise ValueError("不兼容的协议版本")
                 return {"protocol": 1, "snapshot": self.state()}
+            if method == "updates.selfPrepare":
+                return self.start_self_update(auto=bool(params.get("auto")))
             if method == "resources.searchScope":
                 scope = params.get("scope")
                 if scope not in ("directory", "global"):
@@ -595,7 +635,8 @@ def serve(args):
         @Slot()
         def try_shutdown(self):
             launch_worker = getattr(self.launch, "_worker", None)
-            if self.worker or (launch_worker and launch_worker.isRunning()):
+            if (self.worker or (launch_worker and launch_worker.isRunning())
+                    or (self.self_worker and self.self_worker.isRunning())):
                 return
             self.flush_ini_event()
             self.launch._stop_exit_watch()
@@ -617,6 +658,7 @@ def serve(args):
     # This is a service, not a last-window/last-job-owned GUI application.
     app.setQuitLockEnabled(False)
     bridge = Bridge()
+    QTimer.singleShot(1500, lambda: bridge.start_self_update(auto=True))
 
     def read():
         try:

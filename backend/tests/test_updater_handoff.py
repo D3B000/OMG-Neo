@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from updater_handoff import UPDATER, apply_pending_updater
+from updater_handoff import LEGACY_UPDATER, UPDATER, apply_pending_updater
 
 
 class HandoffTests(unittest.TestCase):
@@ -55,3 +55,12 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(apply_pending_updater(self.root))
         self.assertIn(self.checksum, (self.root / (UPDATER + '.sha256')).read_text())
         self.assertFalse(apply_pending_updater(self.root))
+
+    def test_legacy_pending_name_is_applied(self):
+        legacy_incoming = self.pending / LEGACY_UPDATER
+        legacy_target = self.root / LEGACY_UPDATER
+        legacy_target.write_bytes(b'old legacy updater')
+        self.incoming.rename(legacy_incoming)
+        self.assertTrue(apply_pending_updater(self.root))
+        self.assertEqual(legacy_target.read_bytes(), b'new updater')
+        self.assertIn(LEGACY_UPDATER, (self.root / (LEGACY_UPDATER + '.sha256')).read_text())

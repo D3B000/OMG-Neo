@@ -11,7 +11,7 @@ import sys
 if not getattr(sys, 'frozen', False):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'OMGLite/src'))
 from omg.core import download
-from engine import UpdateError, inspect_package, preview_payload, safe_path
+from engine import UpdateError, digest, inspect_package, preview_payload, safe_path
 
 REPOSITORY = 'D3B000/OMG-Neo'
 
@@ -34,6 +34,7 @@ class Release:
     sha256: str = ''
     url: str = ''
     size: int = 0
+    source: str = 'api'
 
 
 class UpdateSource(Protocol):
@@ -86,6 +87,7 @@ class GitHubSource:
                     url = 'https://github.com' + url
                 assets.append({'name': unquote(urlsplit(url).path.rsplit('/', 1)[-1]),
                                'browser_download_url': url})
+        source = 'api' if isinstance(data, dict) and data.get('tag_name') else 'html'
         candidates = []
         for asset in assets:
             name, url = asset.get('name', ''), asset.get('browser_download_url', '')
@@ -100,19 +102,18 @@ class GitHubSource:
             checksum = checksum[7:] if checksum.startswith('sha256:') else ''
             if checksum and not re.fullmatch('[a-fA-F0-9]{64}', checksum):
                 raise UpdateError('Release SHA-256 格式无效。')
-            candidates.append(Release(version, configuration, name, checksum.lower(), url, asset.get('size', 0)))
+            candidates.append(Release(version, configuration, name, checksum.lower(), url,
+                                      asset.get('size', 0), source))
         if len(candidates) != 1:
             raise UpdateError(f'最新 Release 中需要唯一的 OMG-Neo {configuration} ZIP，找到 {len(candidates)} 个。')
         return candidates[0]
 
     def fetch_release(self, release: Release, destination: Path) -> Path:
-        if (not self._asset_url(release.url) or Path(release.asset_name).name != release.asset_name
-                or '/' in release.asset_name or '\\' in release.asset_name):
+        if not _valid_asset(release):
             raise UpdateError('Release 下载地址或包名无效。')
         destination = safe_path(destination)
         destination.mkdir(parents=True, exist_ok=True)
-        key = hashlib.sha256(f'{release.url}|{release.sha256}|{release.size}'.encode()).hexdigest()[:16]
-        final = safe_path(destination / f'{key}-{release.asset_name}')
+        final = release_path(release, destination)
         partial = safe_path(final.with_suffix('.zip.part'))
         class Signal:
             def __init__(self, callback):
@@ -143,6 +144,40 @@ class GitHubSource:
             final.unlink(missing_ok=True)
             raise
         return final
+
+
+def _valid_asset(release: Release) -> bool:
+    return (bool(release.url) and Path(release.asset_name).name == release.asset_name
+            and '/' not in release.asset_name and '\\' not in release.asset_name)
+
+
+def release_path(release: Release, destination: Path) -> Path:
+    """Stable cache name; the key changes when the publisher changes the asset."""
+    if not _valid_asset(release):
+        raise UpdateError('Release 下载地址或包名无效。')
+    key = hashlib.sha256(f'{release.url}|{release.sha256}|{release.size}'.encode()).hexdigest()[:16]
+    return safe_path(safe_path(destination) / f'{key}-{release.asset_name}')
+
+
+def cached_release(release: Release, destination: Path, progress=None):
+    """Reuse an already verified download instead of re-requesting the same asset."""
+    final = release_path(release, destination)
+    if not final.is_file():
+        return None
+    stat = final.stat()
+    if release.size and stat.st_size != release.size:
+        return None
+    if release.sha256 and digest(final) != release.sha256:
+        return None
+    try:
+        package = inspect_package(final, release.sha256, progress)
+        metadata = preview_payload(package)
+    except UpdateError:
+        return None
+    if (metadata['configuration'] != release.configuration
+            or not same_version(metadata['version'], release.version)):
+        return None
+    return final, package
 
 
 def local_package(value: str) -> Path:

@@ -240,6 +240,14 @@ def main() -> int:
     parser.add_argument('--create-manifest', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--version', default='0.0.1+1', help=argparse.SUPPRESS)
     parser.add_argument('--configuration', choices=('Debug', 'Release'), help=argparse.SUPPRESS)
+    parser.add_argument('--check', action='store_true', help='只检查最新版本，输出 JSON')
+    parser.add_argument('--download', action='store_true', help='检查并预下载、校验更新包')
+    parser.add_argument('--apply', action='store_true', help='无头安装；需配合 --yes')
+    parser.add_argument('--yes', action='store_true', help='确认无头安装')
+    parser.add_argument('--silent', action='store_true', help='不输出进度，只输出 JSON')
+    parser.add_argument('--force-check', action='store_true', help='忽略本地检查缓存')
+    parser.add_argument('--wait-for-exit', type=float, default=0,
+                        help='安装前等待应用进程退出，单位秒')
     args = parser.parse_args()
     if args.create_manifest:
         if not args.configuration:
@@ -248,10 +256,13 @@ def main() -> int:
         print('更新清单已生成。')
         return 0
     if os.name != 'nt':
-        parser.error('TUI 更新器仅支持 Windows。')
+        parser.error('更新器仅支持 Windows。')
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, 'reconfigure'):
             stream.reconfigure(encoding='utf-8', errors='replace')
+    if args.check or args.download or args.apply:
+        from headless import run as run_headless
+        return run_headless(args)
     return TUI(args.install_dir, args.package, args.sha256).run()
 
 

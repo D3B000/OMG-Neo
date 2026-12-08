@@ -15,6 +15,7 @@ class NeoController extends ChangeNotifier {
   Map<String, dynamic> settings = {}, versions = {};
   Map<String, dynamic> buildState = {}, resources = {}, cleanup = {};
   Map<String, dynamic> bisectState = {};
+  Map<String, dynamic> selfUpdate = {'status': 'idle'};
   bool bisectActive = false;
   final _buildLogs = LogBuffer()..add('终端已就绪。');
   List<String> get buildLogs => _buildLogs.lines;
@@ -27,6 +28,31 @@ class NeoController extends ChangeNotifier {
   String? resourceRoot;
   List<String> get resourceFolders =>
       (settings['resource_folders'] as List? ?? []).cast<String>();
+
+  String? get selfUpdateTip {
+    final status = selfUpdate['status'] as String?;
+    final version = selfUpdate['version'] as String? ?? '';
+    switch (status) {
+      case 'ready':
+        return '已后台下载 $version；退出应用后运行 OMG-Neo-Updater.exe 即可安装';
+      case 'pending':
+      case 'cached':
+        return '发现新版本 $version，正在后台校验更新包';
+      case 'current':
+        return '已是最新版本';
+      case 'error':
+        return '后台更新检查失败：${selfUpdate['error'] ?? '未知原因'}';
+      default:
+        return null;
+    }
+  }
+
+  void _applySelfUpdate(dynamic value) {
+    if (value is! Map) return;
+    selfUpdate = Map<String, dynamic>.from(value);
+    update.tooltip = selfUpdateTip;
+    update.notifyListeners();
+  }
 
   void selectResourceRoot(String? root) {
     if (root == resourceRoot ||
@@ -148,6 +174,7 @@ class NeoController extends ChangeNotifier {
     }
     final previousGimi = settings['gimi_folder'];
     settings = Map<String, dynamic>.from(snapshot['settings'] as Map);
+    if (snapshot['selfUpdate'] != null) _applySelfUpdate(snapshot['selfUpdate']);
     if ((resourceRoot != null && !resourceFolders.contains(resourceRoot)) ||
         (resourceRoot == null &&
             settings['gimi_folder'] == '' &&
@@ -189,6 +216,9 @@ class NeoController extends ChangeNotifier {
       case 'settings.ini':
         status = data['message'] as String? ?? status;
         if (data['status'] == 'error') error = '配置已保存，INI 同步失败：$status';
+      case 'selfUpdate.state':
+        _applySelfUpdate(data);
+        notifyListeners();
       case 'task.progress':
         if (data['taskId'] != null &&
             (!busy || (taskId != null && taskId != data['taskId']))) {
@@ -450,6 +480,9 @@ class NeoController extends ChangeNotifier {
       _scopeWritesPending--;
     }
   }
+
+  Future<Map<String, dynamic>> prepareSelfUpdate({bool auto = false}) =>
+      backend.call('updates.selfPrepare', {'auto': auto});
 
   Future<Map<String, dynamic>> releaseNotes(String version) =>
       backend.call('updates.notes.get', {'version': version});

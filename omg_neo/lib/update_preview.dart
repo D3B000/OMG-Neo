@@ -13,6 +13,7 @@ class UpdatePreviewController extends ChangeNotifier {
   VoidCallback? onAction;
   bool enabled = true;
   String? message;
+  String? tooltip;
 
   /// The timer animates unknown progress only; completion comes from the backend.
   void live(
@@ -93,13 +94,17 @@ class UpdatePreview extends StatelessWidget {
                 ? null
                 : () => controller.start(
                     reduceMotion: MediaQuery.disableAnimationsOf(context)));
-        if (compact) return button;
+        final tip = controller.tooltip;
+        final action = tip == null || tip.isEmpty
+            ? button
+            : Tooltip(message: tip, child: button);
+        if (compact) return action;
         return Row(children: [
           Expanded(
               child: Text('版本信息',
                   style: EfType.ui(17,
                       weight: 700, color: EfColors.of(context).ink))),
-          button,
+          action,
         ]);
       });
 }
