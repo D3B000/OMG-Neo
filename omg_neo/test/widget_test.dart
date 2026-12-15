@@ -619,7 +619,7 @@ void main() {
     await tester.ensureVisible(find.byKey(const ValueKey('build.ritual')));
     await tester.tap(find.byKey(const ValueKey('build.ritual')));
     await tester.pumpAndSettle();
-    expect(find.text('涂装(py)'), findsNothing);
+    expect(find.text('涂装'), findsNothing);
     await tester.tap(find.text('清理'));
     await shot(tester, 'build-cleanup');
     await tester.tap(find.text('返回构建'));

@@ -132,7 +132,10 @@ class _BuildConsoleState extends State<BuildConsole> {
     final options = state['options'] as Map?;
     if (options == null) return;
     d.source = options['source'] as int;
-    d.ritualType = options['ritualType'] as int;
+    // ritualType 2 was the retired Rust paint option; the single C# paint is 1.
+    // Normalize persisted 2 -> 1 so the two-segment control always has a selection.
+    final ritualType = options['ritualType'] as int;
+    d.ritualType = ritualType == 2 ? 1 : ritualType;
     d.copyType = options['copyType'] as int;
     d.version = options['version'] as String;
     d.project = options['project'] as String;
@@ -451,7 +454,7 @@ class _BuildConsoleState extends State<BuildConsole> {
           Row(children: [
             Expanded(
                 child: compactSegments('build.ritualType',
-                    ['包装', '涂装(py)', '涂装(rs)'], d.ritualType, (v) {
+                    ['包装', '涂装'], d.ritualType, (v) {
               d.ritualType = v;
               change({'ritualType': v});
             })),

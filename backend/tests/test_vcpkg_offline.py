@@ -171,5 +171,109 @@ class VcpkgOfflineTests(unittest.TestCase):
             self.assertTrue(result.restore_patched)
 
 
+class ForkVcpkgLayoutTests(unittest.TestCase):
+    """fork 3.2.1+ 混合形态：fork 身份 + vcpkg-installed 依赖布局。
+
+    依赖处理必须跟随 vcxproj 实际引用的布局，不能因 flavor=fork 就跳过
+    库布置与 restore guard，否则静态库检查报缺、构建时报 MSB3073。
+    """
+
+    def _make_fork(self, root: Path, *, vcpkg_ref: bool = True) -> Path:
+        entry = root / "DirectX11" / "DirectX11.vcxproj"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        if vcpkg_ref:
+            entry.write_text(
+                r"<Project><ItemDefinitionGroup><AdditionalDependencies>"
+                r"$(SolutionDir)vcpkg-installed\x64-windows-static\lib\pcre2-8.lib;"
+                r"$(SolutionDir)vcpkg-installed\x64-windows-static\lib\DirectXTex.lib"
+                r"</AdditionalDependencies></ItemDefinitionGroup></Project>",
+                encoding="utf-8")
+        else:
+            entry.write_text("<Project />", encoding="utf-8")
+        tools = root / "tools"
+        tools.mkdir(parents=True, exist_ok=True)
+        (tools / "restore-deps.ps1").write_text(
+            '[CmdletBinding()]\nparam(\n    [string]$VcpkgRoot\n)\n'
+            'git submodule sync --recursive\n', encoding="utf-8")
+        # fork 专属结构：预编译库目录 + SafetyHook FetchContent
+        for name in ("MinHook-lib", "pcre2-lib", "DirectXTK-lib", "DirectXTex-lib"):
+            (root / "ThirdPartyLibs" / name).mkdir(parents=True, exist_ok=True)
+        cmake = root / "ThirdPartyLibs" / "SafetyHook" / "CMakeLists.txt"
+        cmake.parent.mkdir(parents=True, exist_ok=True)
+        cmake.write_text("# cmake\n", encoding="utf-8")
+        return root
+
+    def _make_pool(self, work: Path) -> Path:
+        pool = work / source_prep.SHARED_LIBS
+        for name, rel in source_prep._SHARED_LIB_PATHS.items():
+            path = pool / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"MOCKLIB" + name.encode("ascii"))
+        dtk = pool / "DirectXTK-lib" / "x64-windows-static" / "include" / "directxtk"
+        dtk.mkdir(parents=True, exist_ok=True)
+        (dtk / "WICTextureLoader.h").write_text("// mock\n", encoding="utf-8")
+        return pool
+
+    def test_uses_vcpkg_deps_reads_vcxproj_ref(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            with_ref = self._make_fork(work / "project" / "XXMI-Libs-Package-Forked-3.2.1")
+            without_ref = self._make_fork(
+                work / "project" / "XXMI-Libs-Package-Forked-2.0.0", vcpkg_ref=False)
+            self.assertTrue(source_prep.uses_vcpkg_deps(str(with_ref)))
+            self.assertFalse(source_prep.uses_vcpkg_deps(str(without_ref)))
+
+    def test_fork_vcpkg_profile_keeps_fork_identity(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            self._make_pool(work)
+            root = self._make_fork(work / "project" / "XXMI-Libs-Package-Forked-3.2.1")
+            profile = source_prep.detect_build_profile(str(root))
+            self.assertEqual(profile.flavor, "fork")
+            self.assertEqual(profile.name, "fork-fetch")
+            self.assertTrue(profile.vcpkg)
+            self.assertTrue(profile.restore_guard)
+            desc = source_prep.describe(str(root))
+            self.assertEqual(desc["deps"]["mode"], "vcpkg")
+            self.assertTrue(desc["deps"]["pending"])
+            self.assertTrue(desc["restore_pending"])
+            self.assertTrue(desc["deps"]["fetch"])  # SafetyHook 提示仍在
+
+    def test_fork_vcpkg_stages_libs_and_guard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            pool = self._make_pool(work)
+            root = self._make_fork(work / "project" / "XXMI-Libs-Package-Forked-3.2.1")
+
+            result = source_prep.prepare_source(str(root))
+            self.assertTrue(result.ok)
+            self.assertTrue(result.ready)
+            self.assertTrue(result.vcpkg_staged)
+            self.assertTrue(result.restore_patched)
+            self.assertEqual(result.flavor, "fork")
+            self.assertEqual(result.profile, "fork-fetch")
+
+            for name in source_prep.VCPKG_LIBS:
+                target = root / source_prep.VCPKG_REL / name
+                self.assertTrue(target.is_file(), f"缺库 {target}")
+                self.assertEqual(target.read_bytes(),
+                                 (pool / source_prep._SHARED_LIB_PATHS[name]).read_bytes())
+            text = (root / "tools" / "restore-deps.ps1").read_text(encoding="utf-8")
+            self.assertIn(source_prep._RESTORE_GUARD, text)
+
+    def test_fork_without_vcpkg_ref_untouched(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            self._make_pool(work)
+            root = self._make_fork(
+                work / "project" / "XXMI-Libs-Package-Forked-2.0.0", vcpkg_ref=False)
+            profile = source_prep.detect_build_profile(str(root))
+            self.assertFalse(profile.vcpkg)
+            result = source_prep.prepare_source(str(root))
+            self.assertFalse(result.vcpkg_staged)
+            self.assertFalse(result.restore_patched)
+            self.assertFalse((root / source_prep.VCPKG_REL).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

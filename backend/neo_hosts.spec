@@ -13,8 +13,8 @@ excluded = ['PySide6.QtWidgets', 'PySide6.QtGui', 'PySide6.QtMultimedia',
             'PySide6.QtNetwork', 'cryptography', 'OpenSSL', 'urllib3.contrib.pyopenssl']
 service = Analysis([str(root / 'main.py')], pathex=[str(root), str(lite)],
     binaries=[], datas=[(str(root / 'vendor/ritual'), 'resources/binaries/ritual')],
-    hiddenimports=['omg.core.paths'], hookspath=[], hooksconfig={}, runtime_hooks=[],
-    excludes=excluded, noarchive=False, optimize=0)
+    hiddenimports=['omg.core.paths', 'ritual_bundle'], hookspath=[], hooksconfig={},
+    runtime_hooks=[], excludes=excluded, noarchive=False, optimize=0)
 injector = Analysis([str(root / 'injector_main.py')], pathex=[str(root), str(lite)],
     binaries=[], datas=[(str(lite / 'omg/resources/binaries/loader'), 'resources/binaries/loader')],
     hiddenimports=['omg.core.paths'], hookspath=[], hooksconfig={},

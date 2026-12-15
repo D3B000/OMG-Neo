@@ -574,6 +574,36 @@ def official_submodules_missing(root: str) -> bool:
     return False
 
 
+#: vcxproj 实际链接 vcpkg-installed 静态库的引用特征。fork 3.x 起 fork 分支
+#: 也改用这套布局，依赖处理必须跟随实际布局，不能只看 flavor 标签。
+_VCPKG_LIB_REF_RE = re.compile(
+    r"vcpkg-installed[\\/]x64-windows-static[\\/]lib[\\/]", re.IGNORECASE)
+
+
+def uses_vcpkg_deps(root: str) -> bool:
+    """vcxproj 是否实际引用 ``vcpkg-installed\\...\\lib\\*.lib``（只读）。
+
+    fork 3.2.1 目录名含 ``Forked``、带 ``*-lib`` 与 SafetyHook FetchContent，
+    但入口工程链接的是 vcpkg-installed 库，还用 ``BeforeTargets`` 调
+    ``restore-deps.ps1``——与官方 1.4.5 同一套依赖机制，必须同样布置库并加 guard。
+    """
+    if not root or not os.path.isdir(root):
+        return False
+    for path in _vcxproj_files(root):
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                if _VCPKG_LIB_REF_RE.search(f.read()):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _uses_vcpkg_layout(root: str) -> bool:
+    """是否走 vcpkg 依赖机制：官方版，或源码实际引用 vcpkg-installed 库。"""
+    return is_official(root) or uses_vcpkg_deps(root)
+
+
 def detect_build_profile(root: str) -> BuildProfile:
     """按目录名 + 目录结构 + 文件特征选择本次编译配置。
 
@@ -592,7 +622,9 @@ def detect_build_profile(root: str) -> BuildProfile:
     tp = os.path.join(root, SHARED_LIBS)
     bundled = any(os.path.isdir(os.path.join(tp, d)) for d in (
         "MinHook-lib", "pcre2-lib", "DirectXTK-lib", "DirectXTex-lib"))
-    vcpkg = official and (restore or manifest)
+    # fork 3.x 起 fork 分支也用 vcpkg-installed 布局：只要 vcxproj 实际引用，
+    # 就按 vcpkg 机制布置库/加 guard，不再用 is_official() 卡住。
+    vcpkg = uses_vcpkg_deps(root) or (official and (restore or manifest))
     d3d12 = "d3d12" in text
     vulkan = "vulkan" in text
     requires_full_clone = official and official_submodules_missing(root)
@@ -638,12 +670,15 @@ def _shared_lib_source(name: str, root: str, pool_root: Optional[str] = None) ->
 
 
 def vcpkg_libs_missing(root: str) -> bool:
-    """官方版 1.4.5+ 的 vcpkg-installed 是否缺库（只读，用于构建门禁）。
+    """vcpkg-installed 是否缺库（只读，用于构建门禁）。
+
+    官方 1.4.5+ 与 fork 3.2.1+ 都走这套布局；取决于源码是否实际引用
+    vcpkg-installed，而非 flavor 标签。
 
     与 :func:`needs_vcpkg_stage` 的区别：这里不要求公共池能提供——池缺失时也
     必须让门禁拦下构建，否则 restore-deps 会在 MSBuild 里报 MSB3073。
     """
-    if not is_official(root):
+    if not _uses_vcpkg_layout(root):
         return False
     if not (os.path.isfile(os.path.join(root, ENTRY_VCXPROJ))
             and os.path.isfile(os.path.join(root, RESTORE_DEPS))):
@@ -669,7 +704,8 @@ def needs_vcpkg_stage(root: str, pool_root: Optional[str] = None) -> bool:
 def stage_vcpkg_libs(root: str, pool_root: Optional[str] = None) -> bool:
     """从公共 ThirdPartyLibs 池把官方版所需静态库布置成 vcpkg-installed 布局。
 
-    只处理官方版（fork 自带 ThirdPartyLibs，布局不同，不能混用）。复制采用
+    只处理走 vcpkg-installed 布局的源码（官方 1.4.5+ 与 fork 3.2.1+）；
+    fork 2.x 自带 ThirdPartyLibs 原生库，布局不同，不能混用。复制采用
     ``copy2`` 保留时间戳；已齐全则不动磁盘。返回是否真的复制了文件。
     pool_root 显式传入时优先使用，否则按固定布局从 build-work 推导。
     """
@@ -719,8 +755,12 @@ def stage_vcpkg_libs(root: str, pool_root: Optional[str] = None) -> bool:
 
 
 def needs_restore_patch(root: str) -> bool:
-    """官方版的 restore-deps.ps1 是否缺少离线 guard（只读判断）。"""
-    if not is_official(root):
+    """走 vcpkg 布局时，restore-deps.ps1 是否缺少离线 guard（只读判断）。
+
+    官方 1.4.5+ 与 fork 3.2.1+ 都在 ``BeforeTargets`` 里调 restore-deps.ps1；
+    非 Git 源码包若没有 guard，第一步 ``git submodule sync`` 必报 MSB3073。
+    """
+    if not _uses_vcpkg_layout(root):
         return False
     path = os.path.join(root, RESTORE_DEPS)
     if not os.path.isfile(path):
@@ -886,7 +926,8 @@ def prepare_source(root: str, profile: Optional[BuildProfile] = None) -> PrepRes
     5. ``official-vcpkg``：给 restore-deps.ps1 加离线 guard，跳过非 Git 下的 vcpkg 恢复；
     6. ``official-vcpkg``：submodule 为空时阻断，按 BUILDING.md 要求完整 Git clone。
 
-    vcpkg 两招只对官方版生效——fork 自带 ThirdPartyLibs，两套布局不能混用。
+    vcpkg 两招对「实际走 vcpkg-installed 布局」的源码生效（官方 1.4.5+、
+    fork 3.2.1+）；fork 2.x 自带 ThirdPartyLibs 原生库，两套布局不能混用。
     幂等：已打过的补丁不再动磁盘。任何 IO 异常都在内部吞掉并降级，
     绝不让预处理把构建流程本身搞挂。
     """
@@ -1026,14 +1067,15 @@ def describe(root: str, cpp23: Optional[bool] = None) -> dict:
     deps_missing = profile.vcpkg and vcpkg_libs_missing(root)
     restore_pending = profile.restore_guard and needs_restore_patch(root)
     submodules = profile.requires_full_clone and official_submodules_missing(root)
-    fetch_cmake = (not profile.vcpkg) and os.path.isfile(os.path.join(root, SAFETYHOOK_CMAKE))
+    # fork 3.2.1 同时走 vcpkg 布局与 SafetyHook FetchContent，两种提示都要给
+    fetch_cmake = os.path.isfile(os.path.join(root, SAFETYHOOK_CMAKE))
     fetch_ready = bool(glob.glob(os.path.join(root, "build", "safetyhook", "*",
                                              "_deps", "safetyhook-src", "include")))
 
     blockers: List[str] = []
     notes: List[str] = []
     if deps_missing and not deps_pending:
-        blockers.append("官方版缺少 vcpkg 静态库，且公共 ThirdPartyLibs 池无法补足")
+        blockers.append("缺少 vcpkg 静态库，且公共 ThirdPartyLibs 池无法补足")
     if submodules:
         blockers.append("官方版 submodule 为空，请用完整 Git clone（含 DirectX-Headers/utfcpp）")
     if fetch_cmake and not fetch_ready:
@@ -1046,7 +1088,7 @@ def describe(root: str, cpp23: Optional[bool] = None) -> dict:
     if patch_needed:
         notes.append(f"工具集将统一为 {effective}（向下兼容配置）")
     if deps_pending:
-        notes.append("官方版依赖将从公共池布置到 vcpkg-installed")
+        notes.append("依赖将从公共池布置到 vcpkg-installed")
     if restore_pending:
         notes.append("restore-deps.ps1 将加离线 guard（非 Git 源码包）")
 
