@@ -9,6 +9,7 @@ endfield-ui-skill-main.zip
 **/__pycache__/
 *.py[cod]
 !backend/vendor/ritual/*.pyd
+!backend/vendor/ritual/**/*.pyd
 *.log
 *.bak
 .env
