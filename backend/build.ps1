@@ -8,6 +8,25 @@ if ((Test-Path -LiteralPath $Output) -and
     (Get-ChildItem -LiteralPath $Output -Force | Select-Object -First 1)) {
   throw "后端分发目录必须为空，以免旧依赖残留：$Output"
 }
+# 仪式实现位于私有仓库；存在构建脚本与私仓源码时先合并进 PYZ 再打包，
+# 使发布包不依赖未入库的 Cython 子模块 pyd。缺少私仓源码时回退原流程。
+$ritualScript = Join-Path $backendRoot 'build_backend_with_ritual.py'
+$privateRitual = [IO.Path]::GetFullPath((Join-Path $backendRoot '..\..\OMGLite-ritual\src'))
+if ((Test-Path -LiteralPath $ritualScript -PathType Leaf) -and
+    (Test-Path -LiteralPath $privateRitual -PathType Container)) {
+  $previousPreference = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  $buildCode = 0
+  try {
+    & $Python $ritualScript --output $Output
+    $buildCode = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $previousPreference
+  }
+  if ($buildCode -ne 0) { throw 'Python 后端打包失败（含仪式源码合并）。' }
+  Write-Output "后端已发布：$Output"
+  return
+}
 $distRoot = Join-Path $backendRoot 'dist'
 # PyInstaller streams its whole progress log to stderr. Under
 # $ErrorActionPreference='Stop' PowerShell treats the first non-fatal INFO line
