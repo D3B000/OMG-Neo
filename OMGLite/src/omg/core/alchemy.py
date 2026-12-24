@@ -57,6 +57,7 @@ from omg.core import build_env
 from omg.core import download
 from omg.core import lanzou
 from omg.core import source_prep
+from omg.core import submodule_pins
 from omg.core import updates
 from omg.core.gimi_update import DownloadSignals, _parse_version
 from omg.core.logging_setup import logger
@@ -382,11 +383,25 @@ def download_and_extract(release: dict, signals: DownloadSignals,
         except OSError:
             pass
 
+    # ZIP 不含 gitlink：解析官方 tag 的 submodule 提交并按 SHA 缓存到公共池，
+    # 供 source_prep 精确布置；任何失败都不阻断下载，构建前回退旧公共池。
+    tag = str(release.get("tag") or "")
+    target = project_dir_for(version)
+    if tag:
+        try:
+            submodule_pins.sync_submodule_pins(
+                target, tag=tag, version=version,
+                super_repo=f"{XXMI_OWNER}/{XXMI_REPO}",
+                status_cb=lambda line: signals.status.emit(str(line), "info"),
+                should_cancel=should_cancel,
+            )
+        except Exception as e:
+            logger.warning("子模块 gitlink 同步失败（将回退公共池）: %s", e)
+
     _p(100.0)
 
     # 源码 zip 里没有 .git，而 1.2.0+ 的入口工程会用 git 拼版本头（缺了会以
     # MSB3073 收尾）→ 解压完就地补齐，见 omg.core.source_prep。
-    target = project_dir_for(version)
     prep = source_prep.prepare_source(target)
     if prep.changed:
         logger.info("源码预处理（%s）: %s", version, prep.detail)

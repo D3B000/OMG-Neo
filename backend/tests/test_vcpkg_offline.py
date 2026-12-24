@@ -160,15 +160,86 @@ class VcpkgOfflineTests(unittest.TestCase):
             (root / "ThirdPartyLibs" / "d3d12").mkdir(parents=True, exist_ok=True)
             (root / "ThirdPartyLibs" / "utfcpp").mkdir(parents=True, exist_ok=True)
 
+            desc = source_prep.describe(str(root))
+            self.assertFalse(desc["ready"])
+            self.assertTrue(any("完整 Git clone" in b for b in desc["blockers"]))
+
             result = source_prep.prepare_source(str(root))
             self.assertFalse(result.ready)
             self.assertFalse(result.ok)
             self.assertTrue(result.submodules_pending)
+            self.assertFalse(result.submodules_staged)
             self.assertEqual(result.profile, "official-vcpkg")
             self.assertIn("完整 Git clone", result.detail)
             # 库/脚本补丁本身仍应完成，不能因为 submodule 门禁而跳过
             self.assertTrue(result.vcpkg_staged)
             self.assertTrue(result.restore_patched)
+
+    def _make_pool_submodules(self, work: Path, *, which=("d3d12", "utfcpp")):
+        pool = work / source_prep.SHARED_LIBS
+        if "d3d12" in which:
+            header = pool / "d3d12" / "include" / "directx" / "d3d12.h"
+            header.parent.mkdir(parents=True, exist_ok=True)
+            header.write_text("// d3d12\n", encoding="utf-8")
+        if "utfcpp" in which:
+            header = pool / "utfcpp" / "source" / "utf8.h"
+            header.parent.mkdir(parents=True, exist_ok=True)
+            header.write_text("// utf8\n", encoding="utf-8")
+        # 公共池是 git 工作树：布置时必须剔除 .git
+        (pool / "d3d12" / ".git").mkdir(parents=True, exist_ok=True)
+        return pool
+
+    def test_official_submodules_staged_from_pool(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            self._make_pool(work)
+            self._make_pool_submodules(work)
+            root = self._make_project(work / "project" / "XXMI-Libs-Package-1.4.6",
+                                      flavor="official")
+            (root / ".gitmodules").write_text('[submodule "d3d12"]\n', encoding="utf-8")
+            (root / "ThirdPartyLibs" / "d3d12").mkdir(parents=True, exist_ok=True)
+            (root / "ThirdPartyLibs" / "utfcpp").mkdir(parents=True, exist_ok=True)
+            (root / "ThirdPartyLibs" / "d3d12" / ".git").write_text("gitdir: x\n", encoding="utf-8")
+
+            desc = source_prep.describe(str(root))
+            self.assertEqual(desc["blockers"], [])
+            self.assertFalse(desc["deps"]["submodules"])
+            self.assertTrue(any("自动布置" in n for n in desc["notes"]))
+
+            result = source_prep.prepare_source(str(root))
+            self.assertTrue(result.ok)
+            self.assertTrue(result.ready)
+            self.assertTrue(result.submodules_staged)
+            self.assertFalse(result.submodules_pending)
+            self.assertIn("官方 submodule", result.detail)
+            self.assertTrue((root / "ThirdPartyLibs" / "d3d12" / "include"
+                             / "directx" / "d3d12.h").is_file())
+            self.assertTrue((root / "ThirdPartyLibs" / "utfcpp" / "source" / "utf8.h").is_file())
+
+            # 幂等：第二次不再复制，但仍 ready
+            again = source_prep.prepare_source(str(root))
+            self.assertTrue(again.ok)
+            self.assertFalse(again.submodules_staged)
+            self.assertFalse(again.submodules_pending)
+
+    def test_partial_pool_submodules_still_block(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            self._make_pool(work)
+            self._make_pool_submodules(work, which=("d3d12",))
+            root = self._make_project(work / "project" / "XXMI-Libs-Package-1.4.6",
+                                      flavor="official")
+            (root / ".gitmodules").write_text('[submodule "d3d12"]\n', encoding="utf-8")
+            (root / "ThirdPartyLibs" / "d3d12").mkdir(parents=True, exist_ok=True)
+            (root / "ThirdPartyLibs" / "utfcpp").mkdir(parents=True, exist_ok=True)
+
+            result = source_prep.prepare_source(str(root))
+            self.assertFalse(result.ready)
+            self.assertFalse(result.ok)
+            self.assertTrue(result.submodules_staged)
+            self.assertTrue(result.submodules_pending)
+            self.assertTrue((root / "ThirdPartyLibs" / "d3d12" / "include"
+                             / "directx" / "d3d12.h").is_file())
 
 
 class ForkVcpkgLayoutTests(unittest.TestCase):

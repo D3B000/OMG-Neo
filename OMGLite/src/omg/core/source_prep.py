@@ -71,6 +71,7 @@ hook 文件改名（官方 1.4.x）
 from __future__ import annotations
 
 import glob
+import json
 import logging
 import os
 import re
@@ -176,6 +177,26 @@ _SHARED_INCLUDE_DIRS = (
     os.path.join("DirectXTK-lib", "x64-windows-static", "include"),
 )
 
+#: 官方版 submodule 清单：``(目标相对源码路径, 公共池 ThirdPartyLibs 下目录名)``。
+#: tag ZIP 会把它们解成空目录；构建前可由前端从公共池（同 gitlink 版本）补齐。
+#: 池里也没有时才按 BUILDING.md 要求阻断，提示改用完整 Git clone。
+OFFICIAL_SUBMODULES = (
+    (os.path.join(SHARED_LIBS, "d3d12"), "d3d12"),
+    (os.path.join(SHARED_LIBS, "utfcpp"), "utfcpp"),
+)
+
+#: 下载阶段解析 gitlink 后写入源码根的隐藏清单（由 omg.core.submodule_pins 写）。
+PINS_MANIFEST = ".omg-submodule-pins.json"
+#: 精确 submodule 缓存：<公共池>/_pinned/<owner>__<repo>/<sha>/。
+PINNED_DIR = "_pinned"
+PIN_MARKER = ".omg-pinned.json"
+_SAFE_GITHUB_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_GITHUB_URL_RE = re.compile(
+    r"^https?://github\.com/([^/#]+)/([^/#]+?)(?:\.git)?/?$", re.IGNORECASE)
+_GITMODULE_SECTION_RE = re.compile(r'^\s*\[submodule\s+"?([^"\]]+)"?\]\s*$')
+_GITMODULE_KV_RE = re.compile(r"^\s*(path|url)\s*=\s*(.+?)\s*$", re.IGNORECASE)
+
 
 #: restore-deps.ps1 的离线 guard 标记（幂等）
 _RESTORE_GUARD = "# Animibox offline source-package guard"
@@ -219,6 +240,8 @@ class PrepResult(NamedTuple):
     flavor: str = "official"       # official（纯版本号）/ fork（爱好者分支）
     profile: str = "official-vcpkg"  # 本次实际采用的编译配置
     submodules_pending: bool = False  # 官方版缺少 DirectX-Headers/utfcpp submodule
+    submodules_staged: bool = False  # 是否布置了官方 submodule（精确缓存或旧池）
+    submodule_pin_fallback: bool = False  # gitlink 已知但缓存缺失，回退旧池（未校验提交）
 
     @property
     def ok(self) -> bool:
@@ -229,7 +252,8 @@ class PrepResult(NamedTuple):
         """
         if not self.ready:
             return False
-        if self.toolset_patched or self.anchors_patched or self.vcpkg_staged or self.restore_patched:
+        if any((self.toolset_patched, self.anchors_patched, self.vcpkg_staged,
+                self.restore_patched, self.submodules_staged)):
             return True
         return not self.changed or (self.header_written and self.exec_patched)
 
@@ -552,10 +576,87 @@ def _entry_text(root: str) -> str:
         return ""
 
 
-def official_submodules_missing(root: str) -> bool:
-    """官方版 ZIP 是否留下空的 DirectX-Headers/utfcpp submodule 目录。
+def _dir_has_content(path: str) -> bool:
+    """目录存在且至少有一个非 ``.git``/标记条目。"""
+    if not os.path.isdir(path):
+        return False
+    with os.scandir(path) as entries:
+        return any(entry.name not in (".git", PIN_MARKER) for entry in entries)
 
-    BUILDING.md 要求完整 Git clone；tag ZIP 会把这两个 submodule 解成空目录。
+
+def _norm_rel_path(path: str) -> str:
+    """把相对路径归一为本机分隔符；拒绝绝对路径 / 盘符 / ``..``。"""
+    text = (path or "").strip().replace("\\", "/")
+    if not text or text.startswith("/") or ":" in text.split("/")[0]:
+        return ""
+    parts = [p for p in text.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return ""
+    return os.path.normpath("/".join(parts))
+
+
+def parse_gitmodules(root: str) -> List[dict]:
+    """解析源码根 ``.gitmodules``，返回 ``[{name, path, url}]``（只读）。
+
+    ZIP 不含 gitlink 提交号，但保留 ``.gitmodules`` 的路径与地址；
+    精确提交号由下载阶段经 GitHub API 解析（见 omg.core.submodule_pins）。
+    """
+    path = os.path.join(root, ".gitmodules")
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    raw_items: List[dict] = []
+    current: Optional[dict] = None
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        sec = _GITMODULE_SECTION_RE.match(line)
+        if sec:
+            current = {"name": sec.group(1).strip(), "path": "", "url": ""}
+            raw_items.append(current)
+            continue
+        kv = _GITMODULE_KV_RE.match(line)
+        if current is not None and kv:
+            current[kv.group(1).lower()] = kv.group(2).strip()
+    out: List[dict] = []
+    for item in raw_items:
+        rel = _norm_rel_path(item.get("path", ""))
+        if rel:
+            out.append({"name": item.get("name", ""), "path": rel,
+                        "url": item.get("url", "")})
+    return out
+
+
+def _official_submodule_specs(root: str) -> List[dict]:
+    """官方 submodule 规格：优先 ``.gitmodules``；解析不到时回退内置两项。
+
+    内置回退兼容只有占位 ``.gitmodules`` 的老源码包/测试夹具。
+    """
+    parsed = parse_gitmodules(root)
+    if parsed:
+        return parsed
+    return [{"name": os.path.basename(rel), "path": rel, "url": ""}
+            for rel, _ in OFFICIAL_SUBMODULES]
+
+
+def missing_official_submodules(root: str) -> List[str]:
+    """官方版中为空/缺失的 submodule 目标相对路径（只读）。"""
+    missing: List[str] = []
+    for spec in _official_submodule_specs(root):
+        if not _dir_has_content(os.path.join(root, spec["path"])):
+            missing.append(spec["path"])
+    return missing
+
+
+def official_submodules_missing(root: str) -> bool:
+    """官方版 ZIP 是否留下空的 submodule 目录。
+
+    BUILDING.md 要求完整 Git clone；tag ZIP 会把 submodule 解成空目录。
     此时复用 Windows SDK 的 d3d12.h 会因缺 ``ID3D12CommandQueue1`` 报 C3668，
     不能当作“官方版没有 d3d12”来裁剪——那是上游正式编译单元。
     """
@@ -563,15 +664,212 @@ def official_submodules_missing(root: str) -> bool:
         return False
     if not os.path.isfile(os.path.join(root, ".gitmodules")):
         return False
-    for rel in (os.path.join("ThirdPartyLibs", "d3d12"),
-                os.path.join("ThirdPartyLibs", "utfcpp")):
-        path = os.path.join(root, rel)
-        if not os.path.isdir(path):
-            return True
-        with os.scandir(path) as entries:
-            if not any(entries):
-                return True
-    return False
+    return bool(missing_official_submodules(root))
+
+
+def github_repo_parts(url: str) -> Optional[tuple]:
+    """解析 ``https://github.com/<owner>/<repo>[.git]`` → (owner, repo)。"""
+    match = _GITHUB_URL_RE.match((url or "").strip())
+    if not match:
+        return None
+    owner, repo = match.group(1), match.group(2)
+    if not (_SAFE_GITHUB_PART_RE.match(owner)
+            and _SAFE_GITHUB_PART_RE.match(repo)):
+        return None
+    return owner, repo
+
+
+def pinned_repo_slug(url: str) -> Optional[str]:
+    """GitHub 子仓 → ``owner__repo`` 缓存目录名；非 GitHub 返回 None。"""
+    parts = github_repo_parts(url)
+    return f"{parts[0]}__{parts[1]}" if parts else None
+
+
+def pinned_cache_dir(pool_root: str, url: str, sha: str) -> Optional[str]:
+    """精确缓存目录 ``<pool>/_pinned/<owner>__<repo>/<sha>``；参数非法返回 None。"""
+    slug = pinned_repo_slug(url)
+    sha_text = (sha or "").strip().lower()
+    if not pool_root or not slug or not _SHA40_RE.match(sha_text):
+        return None
+    return os.path.join(pool_root, PINNED_DIR, slug, sha_text)
+
+
+def pinned_cache_ready(cache_dir: Optional[str], url: str, sha: str) -> bool:
+    """校验精确缓存：marker 的 url/sha 一致且存在实际文件内容。"""
+    if not cache_dir or not os.path.isdir(cache_dir):
+        return False
+    marker = os.path.join(cache_dir, PIN_MARKER)
+    if not os.path.isfile(marker):
+        return False
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("sha", "")).strip().lower() != (sha or "").strip().lower():
+        return False
+    if data.get("url") and pinned_repo_slug(str(data["url"])) != pinned_repo_slug(url):
+        return False
+    return _dir_has_content(cache_dir)
+
+
+def read_submodule_pins(root: str) -> Optional[dict]:
+    """读取源码根 gitlink 清单；不存在/损坏返回 None。"""
+    path = os.path.join(root, PINS_MANIFEST)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _pin_for(root: str, rel: str) -> Optional[dict]:
+    pins = read_submodule_pins(root)
+    if not pins:
+        return None
+    for item in pins.get("submodules") or []:
+        if not isinstance(item, dict):
+            continue
+        if _norm_rel_path(str(item.get("path", ""))) == rel:
+            return item
+    return None
+
+
+def _submodule_pool_dir(root: str, pool_name: str,
+                        pool_root: Optional[str] = None) -> Optional[str]:
+    """公共 ThirdPartyLibs 池里的 submodule 源码目录；无实际内容返回 None。"""
+    path = os.path.join(_pool_root_for(root, pool_root), pool_name)
+    return path if _dir_has_content(path) else None
+
+
+def submodule_stage_plan(root: str, pool_root: Optional[str] = None) -> List[dict]:
+    """为缺失的官方 submodule 计算布置方案（只读，不访问网络）。
+
+    每项字段：``path`` / ``url`` / ``source``（``pinned``：按 gitlink 精确缓存；
+    ``pool``：旧公共池回退；``None``：无可用来源）/ ``pin_sha`` / ``pin_ready`` /
+    ``pin_fallback``（已知 gitlink 但精确缓存不可用，只能回退旧池）。
+
+    优先级：精确缓存 → 旧公共池；已知 gitlink 但缓存缺失时回退旧池并标记
+    ``pin_fallback``，供上层在 detail/notes 中显式告警。
+    """
+    if not is_official(root):
+        return []
+    if not os.path.isfile(os.path.join(root, ".gitmodules")):
+        return []
+    pool = _pool_root_for(root, pool_root)
+    plan: List[dict] = []
+    for spec in _official_submodule_specs(root):
+        rel = spec["path"]
+        if _dir_has_content(os.path.join(root, rel)):
+            continue
+        url = spec.get("url", "")
+        pin = _pin_for(root, rel)
+        pin_sha = ""
+        pin_ready = False
+        pin_known = False
+        pin_url = url
+        if pin:
+            sha = str(pin.get("sha", "")).strip().lower()
+            if _SHA40_RE.match(sha):
+                pin_known = True
+                pin_sha = sha
+                pin_url = str(pin.get("url") or url)
+                cache = pinned_cache_dir(pool, pin_url, pin_sha)
+                pin_ready = pinned_cache_ready(cache, pin_url, pin_sha)
+        if pin_ready:
+            source = "pinned"
+            pin_fallback = False
+        elif _submodule_pool_dir(root, os.path.basename(rel), pool_root):
+            source = "pool"
+            pin_fallback = bool(pin_known)
+        else:
+            source = None
+            pin_fallback = False
+        plan.append({"path": rel, "url": pin_url or url, "source": source,
+                     "pin_sha": pin_sha, "pin_ready": pin_ready,
+                     "pin_fallback": pin_fallback})
+    return plan
+
+
+def needs_submodule_stage(root: str, pool_root: Optional[str] = None) -> bool:
+    """官方版 tag ZIP 缺 submodule，且缓存或公共池能提供 → 需要布置。"""
+    return any(item["source"] for item in submodule_stage_plan(root, pool_root))
+
+
+def stage_official_submodules(root: str, pool_root: Optional[str] = None,
+                              plan: Optional[List[dict]] = None) -> bool:
+    """把缺失的官方 submodule 布置到源码空目录（精确缓存优先，旧池回退）。
+
+    只补「目标目录为空/缺失」且有来源的项；已有内容的目录一律不动。
+    精确缓存来自 ``_pinned/<owner>__<repo>/<sha>``（下载阶段写入），复制时排除
+    ``.git`` 与 ``.omg-pinned.json``；旧池复制同样排除 ``.git``。幂等。
+    已有来源信息写回 ``plan`` 的 ``staged`` 字段（供 detail 区分来源）。
+    """
+    if not is_official(root):
+        return False
+    if not os.path.isfile(os.path.join(root, ".gitmodules")):
+        return False
+    plan = submodule_stage_plan(root, pool_root) if plan is None else plan
+    pool = _pool_root_for(root, pool_root)
+    copied_files = 0
+    staged_any = False
+    for item in plan:
+        rel = item.get("path", "")
+        source = item.get("source")
+        if not rel or not source:
+            continue
+        dest = os.path.join(root, rel)
+        if _dir_has_content(dest):
+            continue
+        src: Optional[str] = None
+        skip_names = {".git"}
+        if source == "pinned":
+            src = pinned_cache_dir(pool, item.get("url", ""), item.get("pin_sha", ""))
+            if not src or not pinned_cache_ready(src, item.get("url", ""), item.get("pin_sha", "")):
+                # 计划后缓存失效 → 回退旧池并标记告警
+                src = _submodule_pool_dir(root, os.path.basename(rel), pool_root)
+                if src:
+                    source = item["source"] = "pool"
+                    item["pin_fallback"] = True
+                else:
+                    src = None
+            else:
+                skip_names.add(PIN_MARKER)
+        else:
+            src = _submodule_pool_dir(root, os.path.basename(rel), pool_root)
+        if not src:
+            continue
+        module_files = 0
+        try:
+            os.makedirs(dest, exist_ok=True)
+            for base, dirs, files in os.walk(src):
+                dirs[:] = [d for d in dirs if d != ".git"]
+                sub = os.path.relpath(base, src)
+                out_dir = dest if sub == "." else os.path.join(dest, sub)
+                os.makedirs(out_dir, exist_ok=True)
+                for name in files:
+                    if name in skip_names:
+                        continue
+                    target = os.path.join(out_dir, name)
+                    if os.path.isfile(target):
+                        continue
+                    shutil.copy2(os.path.join(base, name), target)
+                    module_files += 1
+        except OSError as e:
+            logger.warning("布置官方 submodule %s 失败: %s", rel, e)
+            continue
+        if module_files:
+            item["staged"] = True
+            staged_any = True
+            copied_files += module_files
+    if staged_any:
+        logger.info("已布置官方 submodule（%d 个文件）", copied_files)
+    return staged_any
 
 
 #: vcxproj 实际链接 vcpkg-installed 静态库的引用特征。fork 3.x 起 fork 分支
@@ -924,7 +1222,9 @@ def prepare_source(root: str, profile: Optional[BuildProfile] = None) -> PrepRes
     3. 给 2.0.0 fork 的 ``DLLMainHook.cpp`` 补仪式注入锚点，避免 C3861；
     4. ``official-vcpkg``：从公共 ThirdPartyLibs 池布置 vcpkg-installed 库/头文件；
     5. ``official-vcpkg``：给 restore-deps.ps1 加离线 guard，跳过非 Git 下的 vcpkg 恢复；
-    6. ``official-vcpkg``：submodule 为空时阻断，按 BUILDING.md 要求完整 Git clone。
+    6. ``official-vcpkg``：把缺失的官方 submodule 布置到空目录——优先按下载阶段
+       记录的 gitlink 用精确缓存（``_pinned/<repo>/<sha>``），缓存不可用再回退
+       旧公共池并显式告警；两者都没有才阻断，按 BUILDING.md 要求完整 Git clone。
 
     vcpkg 两招对「实际走 vcpkg-installed 布局」的源码生效（官方 1.4.5+、
     fork 3.2.1+）；fork 2.x 自带 ThirdPartyLibs 原生库，两套布局不能混用。
@@ -945,13 +1245,14 @@ def prepare_source(root: str, profile: Optional[BuildProfile] = None) -> PrepRes
     anchors_needed = needs_ritual_anchors(root)
     vcpkg_needed = profile.vcpkg and needs_vcpkg_stage(root)
     restore_needed = profile.restore_guard and needs_restore_patch(root)
-    submodules_pending = profile.requires_full_clone and official_submodules_missing(root)
+    submodules_needed = profile.requires_full_clone and official_submodules_missing(root)
+    submodule_plan = submodule_stage_plan(root) if submodules_needed else []
     version_needed = (not git and ver is not None and entry
                       and (needs_patch(root)
                            or not os.path.isfile(os.path.join(root, GENERATED_HEADER))))
 
     if not (version_needed or toolset_needed or anchors_needed
-            or vcpkg_needed or restore_needed or submodules_pending):
+            or vcpkg_needed or restore_needed or submodules_needed):
         if git:
             return PrepResult(False, False, False, "Git 仓库",
                               "源码是 Git 仓库，工具集满足要求，无需处理",
@@ -973,6 +1274,8 @@ def prepare_source(root: str, profile: Optional[BuildProfile] = None) -> PrepRes
     anchors = ensure_ritual_anchors(root) if anchors_needed else False
     vcpkg = stage_vcpkg_libs(root) if vcpkg_needed else False
     restore = patch_restore_deps(root) if restore_needed else False
+    submodules = (stage_official_submodules(root, plan=submodule_plan)
+                  if submodules_needed else False)
 
     header_path = os.path.join(root, GENERATED_HEADER)
     version_pending = version_needed and (
@@ -981,13 +1284,16 @@ def prepare_source(root: str, profile: Optional[BuildProfile] = None) -> PrepRes
     anchors_pending = needs_ritual_anchors(root)
     vcpkg_pending = profile.vcpkg and vcpkg_libs_missing(root)  # 缺库即拦，不管池在不在
     restore_pending = profile.restore_guard and needs_restore_patch(root)
+    # 布置后再判定：公共池能补齐的不再阻断，池也没有才维持完整 clone 提示
+    submodules_pending = profile.requires_full_clone and official_submodules_missing(root)
     ready = not (version_pending or toolset_pending or anchors_pending
                  or vcpkg_pending or restore_pending or submodules_pending)
 
     done = [name for name, ok in (
         ("版本头", header), ("Exec 容错", patched),
         ("工具集", toolset),
-        ("仪式锚点", anchors), ("vcpkg 库", vcpkg), ("离线 guard", restore)) if ok]
+        ("仪式锚点", anchors), ("vcpkg 库", vcpkg), ("离线 guard", restore),
+        ("官方 submodule", submodules)) if ok]
     pending = [name for name, ok in (
         ("版本头", version_pending), ("工具集", toolset_pending),
         ("仪式锚点", anchors_pending), ("vcpkg 库", vcpkg_pending),
@@ -1003,6 +1309,18 @@ def prepare_source(root: str, profile: Optional[BuildProfile] = None) -> PrepRes
         detail += "；已从公共池布置 vcpkg 库"
     if restore:
         detail += "；已跳过非 Git 下的 vcpkg 恢复"
+    pin_fallback = False
+    if submodules:
+        staged_items = [e for e in submodule_plan if e.get("staged")]
+        has_pin = any(e.get("source") == "pinned" for e in staged_items)
+        has_pool = any(e.get("source") == "pool" for e in staged_items)
+        if has_pin and not has_pool:
+            detail += "；已按 gitlink 精确布置官方 submodule"
+        elif any(e.get("pin_fallback") for e in staged_items):
+            pin_fallback = True
+            detail += "；已从公共池布置官方 submodule（精确缓存不可用，未校验提交）"
+        else:
+            detail += "；已从公共池布置官方 submodule"
     if pending:
         detail += "；仍待处理：" + "、".join(pending)
     if submodules_pending:
@@ -1010,7 +1328,9 @@ def prepare_source(root: str, profile: Optional[BuildProfile] = None) -> PrepRes
     return PrepResult(bool(done), header, patched, "", detail,
                       toolset_patched=toolset, ready=ready, anchors_patched=anchors,
                       vcpkg_staged=vcpkg, restore_patched=restore, flavor=flavor,
-                      profile=profile.name, submodules_pending=submodules_pending)
+                      profile=profile.name, submodules_pending=submodules_pending,
+                      submodules_staged=submodules,
+                      submodule_pin_fallback=pin_fallback)
 
 
 # ===========================================================================
@@ -1066,7 +1386,10 @@ def describe(root: str, cpp23: Optional[bool] = None) -> dict:
     deps_pending = profile.vcpkg and needs_vcpkg_stage(root)
     deps_missing = profile.vcpkg and vcpkg_libs_missing(root)
     restore_pending = profile.restore_guard and needs_restore_patch(root)
-    submodules = profile.requires_full_clone and official_submodules_missing(root)
+    submodules_missing = profile.requires_full_clone and official_submodules_missing(root)
+    submodule_plan = submodule_stage_plan(root) if submodules_missing else []
+    submodules_blocked = any(e.get("source") is None for e in submodule_plan)
+    submodules = submodules_blocked
     # fork 3.2.1 同时走 vcpkg 布局与 SafetyHook FetchContent，两种提示都要给
     fetch_cmake = os.path.isfile(os.path.join(root, SAFETYHOOK_CMAKE))
     fetch_ready = bool(glob.glob(os.path.join(root, "build", "safetyhook", "*",
@@ -1077,7 +1400,23 @@ def describe(root: str, cpp23: Optional[bool] = None) -> dict:
     if deps_missing and not deps_pending:
         blockers.append("缺少 vcpkg 静态库，且公共 ThirdPartyLibs 池无法补足")
     if submodules:
-        blockers.append("官方版 submodule 为空，请用完整 Git clone（含 DirectX-Headers/utfcpp）")
+        missing_paths = [str(e.get("path", "")) for e in submodule_plan
+                         if e.get("source") is None]
+        detail_paths = "、".join(p for p in missing_paths if p)
+        blockers.append("官方版 submodule 为空且无可用缓存/公共池"
+                        + (f"（{detail_paths}）" if detail_paths else "")
+                        + "（请用完整 Git clone，含 DirectX-Headers/utfcpp）")
+    elif submodule_plan:
+        if all(e.get("source") == "pinned" for e in submodule_plan):
+            notes.append("官方 submodule 为空，将按 gitlink 精确提交从缓存自动布置")
+        elif any(e.get("pin_fallback") for e in submodule_plan):
+            notes.append("官方 submodule gitlink 已记录但精确缓存不可用，"
+                         "将回退公共池自动布置（未校验提交）")
+        elif any(e.get("source") == "pinned" for e in submodule_plan):
+            notes.append("官方 submodule 为空，部分按 gitlink 精确缓存，"
+                         "其余从公共池自动布置（未校验提交）")
+        else:
+            notes.append("官方 submodule 为空，将从公共池自动布置（未校验提交）")
     if fetch_cmake and not fetch_ready:
         notes.append("SafetyHook/Zydis 由 CMake FetchContent 拉取，首次构建需联网"
                      "（离线请预置 build/safetyhook/Release/_deps）")
